@@ -483,10 +483,21 @@ HTML
 }
 write_decoy "/var/www/decoy" "AI Assistant" "Private instance · authorized access only"
 for s in $SUBDOMAINS; do write_decoy "/var/www/$s" "AI Workspace" "Access to ${s}.${DOMAIN}"; done
+
+# --- ИСПРАВЛЕННАЯ ЛОГИКА HTTP/2 ---
 NGINX_VER=$(nginx -v 2>&1 | sed -nE 's/.*nginx\/([0-9]+\.[0-9]+\.[0-9]+).*/\1/p'); NGINX_VER=${NGINX_VER:-0.0.0}
 if dpkg --compare-versions "$NGINX_VER" ge "1.25.1"; then HTTP2_NEW=1; else HTTP2_NEW=0; fi
 if dpkg --compare-versions "$NGINX_VER" ge "1.19.4"; then HAVE_MODERN=1; else HAVE_MODERN=0; fi
-if [ "$HTTP2_NEW" -eq 1 ]; then H2_LINE="    http2 on;"; H2_LISTEN=""; else H2_LINE=""; H2_LISTEN=" http2"; fi
+
+# Определяем, как включать HTTP/2
+if [ "$HTTP2_NEW" -eq 1 ]; then 
+    H2_LINE="    http2 on;"
+    H2_LISTEN=""
+else 
+    H2_LINE=""
+    H2_LISTEN=" http2"
+fi
+
 if [ "$HAVE_MODERN" -eq 1 ]; then
     CU_LINE="    ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256;"
 else
@@ -499,9 +510,11 @@ if [ "$USE_VLESS" -eq 1 ]; then
 else
     BASE_LISTEN="443"
 fi
+
 LISTEN_DEF="    listen ${BASE_LISTEN} ssl${H2_LISTEN} default_server;"
 LISTEN_MAIN="    listen ${BASE_LISTEN} ssl${H2_LISTEN};"
 CONF="/etc/nginx/conf.d/decoy-master.conf"
+
 cat > "$CONF" <<EOF
 # HTTP: ACME + redirect
 server {
@@ -510,6 +523,7 @@ server {
     location /.well-known/acme-challenge/ { root /var/www/certbot; }
     location / { return 301 https://\$host\$request_uri; }
 }
+
 # HTTPS: DEFAULT (catch-all) — TLS 1.2 + 1.3
 server {
 ${LISTEN_DEF}
@@ -524,6 +538,7 @@ ${H2_LINE}
 ${CU_LINE}
     return 444;
 }
+
 # HTTPS: ОСНОВНОЙ ДОМЕН — TLS 1.2 + 1.3
 server {
 ${LISTEN_MAIN}
@@ -538,6 +553,7 @@ ${H2_LINE}
 ${CU_LINE}
     location / { root /var/www/decoy; index index.html; }
 EOF
+
 if [ -n "$WEB_PATH" ] && [ "$WEB_PATH" != "/" ]; then
 cat >> "$CONF" <<EOF
     location ^~ ${WEB_PATH} {
@@ -578,9 +594,12 @@ cat >> "$CONF" <<EOF
     }
 EOF
 fi
+
 echo "}" >> "$CONF"
+
 for s in $SUBDOMAINS; do
 cat >> "$CONF" <<EOF
+
 # HTTPS: СУБДОМЕН ${s}.${DOMAIN} — ТОЛЬКО TLS 1.3
 server {
 ${LISTEN_MAIN}
@@ -596,6 +615,7 @@ ${CU_LINE}
 }
 EOF
 done
+
 # --- UFW Настройка ---
 if command -v ufw >/dev/null 2>&1; then
     if ufw status | grep -qw "active"; then
