@@ -123,15 +123,17 @@ if [ -n "$ZIP_PATH" ]; then
     trap 'rm -rf "${TMP_DIR}"' EXIT
     unzip -q "$ZIP_PATH" -d "$TMP_DIR"
 
-    SRC_DIR="$(dirname "$(find "$TMP_DIR" -maxdepth 3 -name 'server.py' | head -n 1)")"
-    if [ -z "$SRC_DIR" ] || [ ! -f "${SRC_DIR}/server.py" ]; then
+    SERVER_PY="$(find "$TMP_DIR" -maxdepth 3 -name 'server.py' -print -quit)"
+    if [ -z "$SERVER_PY" ] || [ ! -f "$SERVER_PY" ]; then
         echo -e "${RED}[ОШИБКА] Внутри архива ${ZIP_PATH} не найден файл server.py!${NC}"
         exit 1
     fi
+    SRC_DIR="$(dirname "$SERVER_PY")"
     cp -rf "${SRC_DIR}"/* "${APP_DIR}/"
     echo -e "${GREEN}  -> Файлы веб-станции обновлены из ${ZIP_PATH}${NC}"
 fi
 
+chmod 755 "${APP_DIR}"
 chmod -R a+rX "${APP_DIR}/static"
 chmod +x "${APP_DIR}/install_vps.sh" "${APP_DIR}/update_vps.sh" 2>/dev/null || true
 
@@ -254,7 +256,7 @@ uzd_block = f"""    {MARKER_START}
 if MARKER_START in txt and MARKER_END in txt:
     new_txt = re.sub(
         r"[ \t]*" + re.escape(MARKER_START) + r".*?" + re.escape(MARKER_END),
-        uzd_block,
+        lambda _: uzd_block,
         txt,
         count=1,
         flags=re.DOTALL,
@@ -303,14 +305,14 @@ if not target_span:
 b_start, b_end, block = target_span
 decoy_pat = re.compile(r"[ \t]*location\s+/\s*\{[^}]*root\s+/var/www/decoy[^}]*\}")
 if decoy_pat.search(block):
-    new_block = decoy_pat.sub(uzd_block, block, count=1)
+    new_block = decoy_pat.sub(lambda _: uzd_block, block, count=1)
 else:
     # Если location / был изменён вручную — заменяем первый точный блок `location / { ... }`
     loc_pat = re.compile(r"[ \t]*location\s+/\s*\{[^}]*\}")
     if not loc_pat.search(block):
         print(f"ОШИБКА: внутри блока {domain} не найден 'location / {{ ... }}'!", file=sys.stderr)
         sys.exit(3)
-    new_block = loc_pat.sub(uzd_block, block, count=1)
+    new_block = loc_pat.sub(lambda _: uzd_block, block, count=1)
 
 new_txt = txt[:b_start] + new_block + txt[b_end:]
 with open(conf_path, "w", encoding="utf-8") as f:
