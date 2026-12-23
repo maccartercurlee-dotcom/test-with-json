@@ -1,0 +1,427 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+    echo -e "${RED}Запустите скрипт от имени root: sudo bash $0 [путь_к_архиву.zip]${NC}"
+    exit 1
+fi
+
+APP_DIR="/opt/uzd_web"
+DIST_DIR="${APP_DIR}/dist"
+SERVICE_NAME="uzd-web"
+BACKEND_PORT="8010"
+WORKERS="2"
+NGINX_CONF="/etc/nginx/conf.d/decoy-master.conf"
+
+echo -e "${GREEN}======================================================================${NC}"
+echo -e "${GREEN}  УСТАНОВКА / ОБНОВЛЕНИЕ UZD (Python / AI Studio Vite / Static)${NC}"
+echo -e "${GREEN}  Совместим со скриптом 3x-ui + VLESS XHTTP Reality + Hysteria2 + Nginx${NC}"
+echo -e "${GREEN}======================================================================${NC}"
+echo ""
+
+# ============================================================
+#  1. ПРОВЕРКА NGINX-КОНФИГА ОТ ОСНОВНОГО VPN-СКРИПТА
+# ============================================================
+if [ ! -f "$NGINX_CONF" ]; then
+    echo -e "${RED}[ОШИБКА] Не найден файл $NGINX_CONF!${NC}"
+    echo -e "${YELLOW}Сначала запустите основной VPN-скрипт (3x-ui + Nginx), чтобы он настроил домен, SSL и decoy-master.conf.${NC}"
+    exit 1
+fi
+
+DETECTED_DOMAIN=$(python3 - "$NGINX_CONF" <<'PYEOF'
+import re, sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    txt = f.read()
+m = re.search(r"#\s*HTTPS:\s*ОСНОВНОЙ ДОМЕН.*?server\s*\{.*?server_name\s+([^;\s]+)\s*;", txt, re.DOTALL)
+if m:
+    print(m.group(1).strip())
+    sys.exit(0)
+for cand in re.findall(r"server_name\s+([^;\s]+)\s*;", txt):
+    if cand != "_":
+        print(cand)
+        sys.exit(0)
+PYEOF
+)
+
+if [ -n "$DETECTED_DOMAIN" ]; then
+    echo -e "Обнаружен основной домен из Nginx: ${CYAN}${DETECTED_DOMAIN}${NC}"
+    read -rp "Использовать домен [${DETECTED_DOMAIN}]: " RAW_DOMAIN
+    DOMAIN="${RAW_DOMAIN:-$DETECTED_DOMAIN}"
+else
+    read -rp "Введите основной домен (например, example.com): " RAW_DOMAIN
+    DOMAIN="$RAW_DOMAIN"
+fi
+DOMAIN=$(echo "$DOMAIN" | tr -cd 'a-zA-Z0-9.-' | sed 's/^\.*//;s/\.*$//')
+[ -z "$DOMAIN" ] && { echo -e "${RED}Домен не указан!${NC}"; exit 1; }
+
+# ============================================================
+#  2. ПОИСК ИЛИ ВЫБОР ZIP-АРХИВА (ПОД ЛЮБЫМ НАЗВАНИЕМ)
+# ============================================================
+ZIP_PATH="${1:-}"
+
+if [ -z "$ZIP_PATH" ]; then
+    AUTO_ZIP=$(find /opt /root "$(pwd)" -maxdepth 2 -type f -iname "*.zip" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)
+    if [ -n "$AUTO_ZIP" ] && [ -f "$AUTO_ZIP" ]; then
+        echo -e "Найден самый свежий ZIP-архив: ${CYAN}${AUTO_ZIP}${NC}"
+        read -rp "Путь к ZIP-архиву [${AUTO_ZIP}]: " USER_ZIP
+        ZIP_PATH="${USER_ZIP:-$AUTO_ZIP}"
+    else
+        read -rp "Укажите полный путь к ZIP-архиву (например, /opt/my_app.zip): " USER_ZIP
+        ZIP_PATH="$USER_ZIP"
+    fi
+fi
+
+ZIP_PATH=$(echo "$ZIP_PATH" | sed "s/^['\" ]*//;s/['\" ]*$//")
+
+if [ -z "$ZIP_PATH" ] || [ ! -f "$ZIP_PATH" ]; then
+    echo -e "${RED}[ОШИБКА] Файл не найден: ${ZIP_PATH:-'(пусто)'}${NC}"
+    exit 1
+fi
+
+echo ""
+echo -e "${GREEN}Параметры установки:${NC}"
+echo "  Основной домен:  https://${DOMAIN}/"
+echo "  Папка проекта:   ${APP_DIR}"
+echo "  Архив ZIP:       ${ZIP_PATH}"
+echo ""
+
+# ============================================================
+#  3. БАЗОВЫЕ СИСТЕМНЫЕ ПАКЕТЫ И РАСПАКОВКА
+# ============================================================
+echo -e "${YELLOW}[1/5] Установка базовых пакетов (unzip, python3, curl)...${NC}"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq unzip python3 curl ca-certificates
+
+TMP_DIR="$(mktemp -d /tmp/uzd_install_XXXXXX)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+unzip -q "$ZIP_PATH" -d "$TMP_DIR"
+
+# Определяем тип архива автоматически
+SERVER_PY="$(find "$TMP_DIR" -maxdepth 3 -name 'server.py' -print -quit || true)"
+PKG_JSON="$(find "$TMP_DIR" -maxdepth 3 -name 'package.json' -not -path '*/node_modules/*' -print -quit || true)"
+INDEX_HTML="$(find "$TMP_DIR" -maxdepth 3 -name 'index.html' -not -path '*/node_modules/*' -print -quit || true)"
+
+MODE=""
+if [ -n "$SERVER_PY" ] && [ -f "$(dirname "$SERVER_PY")/requirements.txt" ]; then
+    MODE="python"
+    SRC_DIR="$(dirname "$SERVER_PY")"
+elif [ -n "$PKG_JSON" ]; then
+    MODE="node"
+    SRC_DIR="$(dirname "$PKG_JSON")"
+elif [ -n "$INDEX_HTML" ]; then
+    MODE="static"
+    SRC_DIR="$(dirname "$INDEX_HTML")"
+else
+    echo -e "${RED}[ОШИБКА] В архиве не найдено ни server.py+requirements.txt, ни package.json, ни index.html!${NC}"
+    exit 1
+fi
+
+echo -e "${GREEN}  -> Определён тип проекта: ${CYAN}${MODE}${GREEN} (источник: ${SRC_DIR})${NC}"
+
+mkdir -p "$APP_DIR"
+
+# ============================================================
+#  4. СБОРКА / ЗАПУСК ПО ТИПУ ПРОЕКТА
+# ============================================================
+if [ "$MODE" = "python" ]; then
+    echo -e "${YELLOW}[2/5] Настройка Python FastAPI (${SRC_DIR})...${NC}"
+    apt-get install -y -qq python3-venv python3-pip fonts-dejavu-core
+    cp -rf "${SRC_DIR}"/* "${APP_DIR}/"
+    chmod 755 "$APP_DIR"
+    [ -d "${APP_DIR}/static" ] && chmod -R a+rX "${APP_DIR}/static"
+    chmod +x "${APP_DIR}/install_vps.sh" "${APP_DIR}/update_vps.sh" 2>/dev/null || true
+
+    if [ ! -d "${APP_DIR}/venv" ]; then
+        python3 -m venv "${APP_DIR}/venv"
+    fi
+    "${APP_DIR}/venv/bin/pip" install --upgrade pip -q
+    "${APP_DIR}/venv/bin/pip" install -r "${APP_DIR}/requirements.txt" -q
+
+    if [ -f "${APP_DIR}/web_engine.py" ] && [ -f "${APP_DIR}/uzd_core.py" ]; then
+        (
+            cd "$APP_DIR"
+            "${APP_DIR}/venv/bin/python" -c "
+import web_engine, uzd_core
+mods = web_engine.load_protocols()
+fonts = uzd_core._register_cyrillic_pdf_fonts()
+print(f'  -> Загружено протоколов: {len(mods)} | Шрифты PDF: {fonts}')
+assert len(mods) >= 39, f'Ожидалось >= 39 протоколов, загружено {len(mods)}'
+assert fonts is not None, 'Кириллический TTF-шрифт для PDF не найден!'
+"
+        )
+    fi
+
+    echo -e "${YELLOW}[3/5] Запуск systemd-сервиса (${SERVICE_NAME} на 127.0.0.1:${BACKEND_PORT})...${NC}"
+    cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
+[Unit]
+Description=UZD Clinic Web Station (FastAPI/Uvicorn)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=${APP_DIR}
+Environment="PYTHONUNBUFFERED=1"
+Environment="UZD_DOMAIN=${DOMAIN}"
+ExecStart=${APP_DIR}/venv/bin/uvicorn server:app --host 127.0.0.1 --port ${BACKEND_PORT} --workers ${WORKERS} --proxy-headers --no-access-log
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    systemctl restart "${SERVICE_NAME}"
+
+    HEALTH_OK=0
+    for _ in 1 2 3 4 5 6 7 8; do
+        if curl -fsS "http://127.0.0.1:${BACKEND_PORT}/api/health" >/dev/null 2>&1; then
+            HEALTH_OK=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$HEALTH_OK" -ne 1 ]; then
+        echo -e "${RED}[ОШИБКА] Сервис ${SERVICE_NAME} не ответил на 127.0.0.1:${BACKEND_PORT}!${NC}"
+        journalctl -u "${SERVICE_NAME}" -n 25 --no-pager || true
+        exit 1
+    fi
+
+elif [ "$MODE" = "node" ]; then
+    echo -e "${YELLOW}[2/5] Проверка Node.js и сборка проекта из Google AI Studio...${NC}"
+    NEED_NODE=1
+    if command -v node >/dev/null 2>&1; then
+        NODE_MAJOR=$(node -v | sed 's/^v//' | cut -d'.' -f1)
+        if [ "${NODE_MAJOR:-0}" -ge 18 ]; then
+            NEED_NODE=0
+        fi
+    fi
+    if [ "$NEED_NODE" -eq 1 ]; then
+        echo -e "${YELLOW}  -> Установка Node.js 20 LTS...${NC}"
+        curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+        apt-get install -y -qq nodejs
+    fi
+    echo -e "${GREEN}  -> Node.js: $(node -v), npm: $(npm -v)${NC}"
+
+    BUILD_DIR="/opt/uzd_build_src"
+    rm -rf "$BUILD_DIR"
+    mkdir -p "$BUILD_DIR"
+    cp -rf "${SRC_DIR}/." "${BUILD_DIR}/"
+
+    (
+        cd "$BUILD_DIR"
+        if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+        else
+            npm install --no-audit --no-fund
+        fi
+        npm run build
+    )
+
+    OUT_DIR=""
+    for cand in dist build out; do
+        if [ -d "${BUILD_DIR}/${cand}" ] && [ -f "${BUILD_DIR}/${cand}/index.html" ]; then
+            OUT_DIR="${BUILD_DIR}/${cand}"
+            break
+        fi
+    done
+    if [ -z "$OUT_DIR" ]; then
+        echo -e "${RED}[ОШИБКА] После npm run build не найдена папка dist/build/out с index.html!${NC}"
+        exit 1
+    fi
+
+    echo -e "${YELLOW}[3/5] Копирование собранного сайта в ${DIST_DIR}...${NC}"
+    rm -rf "$DIST_DIR"
+    mkdir -p "$DIST_DIR"
+    cp -rf "${OUT_DIR}/." "${DIST_DIR}/"
+    chmod 755 "$APP_DIR"
+    chmod -R a+rX "$DIST_DIR"
+
+    if [ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]; then
+        systemctl disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    fi
+
+else
+    echo -e "${YELLOW}[2/5] Копирование статического сайта в ${DIST_DIR}...${NC}"
+    rm -rf "$DIST_DIR"
+    mkdir -p "$DIST_DIR"
+    cp -rf "${SRC_DIR}/." "${DIST_DIR}/"
+    chmod 755 "$APP_DIR"
+    chmod -R a+rX "$DIST_DIR"
+
+    echo -e "${YELLOW}[3/5] Python/Node не требуются — сайт раздаётся напрямую через Nginx.${NC}"
+    if [ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]; then
+        systemctl disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    fi
+fi
+
+# ============================================================
+#  5. АККУРАТНАЯ ПОДМЕНА БЛОКА В decoy-master.conf
+#     (3x-ui панель, подписки, Reality, Hysteria2 и субдомены НЕ ТРОГАЕМ!)
+# ============================================================
+echo -e "${YELLOW}[4/5] Подключение сайта к основному домену ${DOMAIN} в Nginx...${NC}"
+mkdir -p /root/nginx_backups
+BACKUP_CONF="/root/nginx_backups/decoy-master.conf.backup-$(date +%F-%H-%M-%S)"
+cp "$NGINX_CONF" "$BACKUP_CONF"
+
+python3 - "$NGINX_CONF" "$DOMAIN" "$APP_DIR" "$DIST_DIR" "$BACKEND_PORT" "$MODE" <<'PYEOF'
+import re, sys
+
+conf_path, domain, app_dir, dist_dir, port, mode = sys.argv[1:7]
+
+with open(conf_path, "r", encoding="utf-8") as f:
+    txt = f.read()
+
+MARKER_START = "# >>> UZD-WEB-STATION START >>>"
+MARKER_END   = "# <<< UZD-WEB-STATION END <<<"
+
+if mode == "python":
+    uzd_block = f"""    {MARKER_START}
+    location = /robots.txt {{
+        add_header Content-Type text/plain;
+        return 200 "User-agent: *\\nDisallow: /\\n";
+    }}
+
+    location /static/ {{
+        alias {app_dir}/static/;
+        expires 1h;
+        add_header Cache-Control "public, max-age=3600";
+        add_header X-Content-Type-Options "nosniff" always;
+    }}
+
+    location / {{
+        client_max_body_size 6m;
+        proxy_pass http://127.0.0.1:{port};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_connect_timeout 15s;
+        proxy_send_timeout 180s;
+        proxy_read_timeout 180s;
+        proxy_buffering off;
+    }}
+    {MARKER_END}"""
+else:
+    uzd_block = f"""    {MARKER_START}
+    location = /robots.txt {{
+        add_header Content-Type text/plain;
+        return 200 "User-agent: *\\nDisallow: /\\n";
+    }}
+
+    location = /api/health {{
+        add_header Content-Type application/json;
+        return 200 '{{"status":"ok","mode":"{mode}"}}';
+    }}
+
+    location /assets/ {{
+        alias {dist_dir}/assets/;
+        expires 7d;
+        add_header Cache-Control "public, max-age=604800, immutable";
+        add_header X-Content-Type-Options "nosniff" always;
+    }}
+
+    location / {{
+        root {dist_dir};
+        index index.html;
+        try_files $uri $uri/ /index.html;
+        add_header X-Content-Type-Options "nosniff" always;
+    }}
+    {MARKER_END}"""
+
+if MARKER_START in txt and MARKER_END in txt:
+    new_txt = re.sub(
+        r"[ \t]*" + re.escape(MARKER_START) + r".*?" + re.escape(MARKER_END),
+        lambda _: uzd_block,
+        txt,
+        count=1,
+        flags=re.DOTALL,
+    )
+    with open(conf_path, "w", encoding="utf-8") as f:
+        f.write(new_txt)
+    print(f"  -> Обновлён блок UZD-WEB-STATION (режим: {mode}) в decoy-master.conf")
+    sys.exit(0)
+
+server_blocks = list(re.finditer(r"server\s*\{", txt))
+target_span = None
+
+for m in server_blocks:
+    start = m.start()
+    depth = 0
+    end = None
+    for i in range(m.end() - 1, len(txt)):
+        ch = txt[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    if end is None:
+        continue
+    block = txt[start:end]
+    if re.search(r"listen\s+80\b", block):
+        continue
+    sn = re.search(r"server_name\s+([^;]+);", block)
+    if not sn:
+        continue
+    if domain in sn.group(1).split():
+        target_span = (start, end, block)
+        break
+
+if not target_span:
+    print(f"ОШИБКА: в {conf_path} не найден HTTPS-блок server {{ ... }} для домена {domain}!", file=sys.stderr)
+    sys.exit(2)
+
+b_start, b_end, block = target_span
+decoy_pat = re.compile(r"[ \t]*location\s+/\s*\{[^}]*root\s+/var/www/decoy[^}]*\}")
+if decoy_pat.search(block):
+    new_block = decoy_pat.sub(lambda _: uzd_block, block, count=1)
+else:
+    loc_pat = re.compile(r"[ \t]*location\s+/\s*\{[^}]*\}")
+    if not loc_pat.search(block):
+        print(f"ОШИБКА: внутри блока {domain} не найден 'location / {{ ... }}'!", file=sys.stderr)
+        sys.exit(3)
+    new_block = loc_pat.sub(lambda _: uzd_block, block, count=1)
+
+new_txt = txt[:b_start] + new_block + txt[b_end:]
+with open(conf_path, "w", encoding="utf-8") as f:
+    f.write(new_txt)
+print(f"  -> Заглушка для {domain} заменена на проект (режим: {mode}); 3x-ui и подписки сохранены")
+PYEOF
+
+if ! nginx -t; then
+    echo -e "${RED}[ОШИБКА] Проверка nginx -t не прошла! Откатываем конфиг из бэкапа...${NC}"
+    cp "$BACKUP_CONF" "$NGINX_CONF"
+    nginx -t && systemctl reload nginx || true
+    exit 1
+fi
+
+systemctl reload nginx
+
+# ============================================================
+#  6. ФИНАЛЬНАЯ ПРОВЕРКА
+# ============================================================
+echo -e "${YELLOW}[5/5] Финальная проверка доступности...${NC}"
+sleep 1
+
+echo -n "  Снаружи через HTTPS (https://${DOMAIN}/api/health): "
+curl -fsSk --max-time 8 "https://${DOMAIN}/api/health" && echo "" || echo -e "${YELLOW}Нет ответа снаружи (проверьте DNS/443)${NC}"
+
+echo ""
+echo -e "${GREEN}======================================================================${NC}"
+echo -e "${GREEN}  ГОТОВО! Проект работает на домене: https://${DOMAIN}/ (режим: ${MODE})${NC}"
+echo -e "${GREEN}======================================================================${NC}"
+echo "  Бэкап старого конфига Nginx: ${BACKUP_CONF}"
+echo "  Обновить на новый архив позже: sudo bash $0 /opt/новый_архив.zip"
