@@ -143,7 +143,7 @@ cat > /etc/letsencrypt/renewal-hooks/deploy/restart-xui-caddy.sh <<'HOOK'
 #!/bin/bash
 chgrp -R caddy /etc/letsencrypt/live /etc/letsencrypt/archive 2>/dev/null || true
 chmod -R g+rX /etc/letsencrypt/live /etc/letsencrypt/archive 2>/dev/null || true
-systemctl reload caddy || systemctl restart caddy || true
+systemctl restart caddy || true
 systemctl restart x-ui || true
 HOOK
 chmod +x /etc/letsencrypt/renewal-hooks/deploy/restart-xui-caddy.sh
