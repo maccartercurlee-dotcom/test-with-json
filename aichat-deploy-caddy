@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+  echo "Ошибка: запусти от root (например: sudo aichat-deploy)"
+  exit 1
+fi
+
+WEB_DIR="/var/www/ai-chat"
+CADDY_CONF="/etc/caddy/Caddyfile"
+RECONFIG=0
+CUSTOM_ZIP=""
+
+for arg in "$@"; do
+  case "$arg" in
+    --reconfig|-r) RECONFIG=1 ;;
+    *.zip) CUSTOM_ZIP="$arg" ;;
+    --help|-h)
+      echo "Использование:"
+      echo "  aichat-deploy                  — установка (первый раз) или обновление"
+      echo "  aichat-deploy --reconfig       — добавить новый домен или сменить текущий"
+      echo "  aichat-deploy /путь/файл.zip   — установить/обновить из конкретного архива"
+      exit 0
+      ;;
+  esac
+done
+
+# 1. Проверка зависимостей
+if ! command -v unzip >/dev/null 2>&1; then
+  echo "Устанавливаю unzip..."
+  apt-get update -qq && apt-get install -y -qq unzip
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Ошибка: на сервере не найден python3."
+  exit 1
+fi
+if ! command -v caddy >/dev/null 2>&1; then
+  echo "Ошибка: Caddy не установлен на этом сервере."
+  exit 1
+fi
+if [ ! -f "$CADDY_CONF" ]; then
+  echo "Ошибка: не найден файл $CADDY_CONF."
+  exit 1
+fi
+
+# 2. Ищем самый свежий архив *ai-chat*.zip
+if [ -n "$CUSTOM_ZIP" ]; then
+  if [ ! -f "$CUSTOM_ZIP" ]; then
+    echo "Ошибка: файл не найден: $CUSTOM_ZIP"
+    exit 1
+  fi
+  LATEST_ZIP="$CUSTOM_ZIP"
+else
+  LATEST_ZIP="$(python3 - << 'PYEOF'
+import os
+roots = [os.getcwd(), "/opt", "/root", "/tmp", "/home"]
+seen = set()
+best_path = ""
+best_ctime = -1.0
+for root in roots:
+    if not os.path.isdir(root):
+        continue
+    root_real = os.path.realpath(root)
+    base_depth = root_real.rstrip("/").count("/")
+    for cur, dirs, files in os.walk(root_real):
+        depth = cur.rstrip("/").count("/") - base_depth
+        if depth >= 3:
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("proc", "sys", "dev")]
+        for f in files:
+            low = f.lower()
+            if low.endswith(".zip") and ("ai-chat" in low or "aichat" in low):
+                full = os.path.join(cur, f)
+                real = os.path.realpath(full)
+                if real in seen:
+                    continue
+                seen.add(real)
+                try:
+                    ct = os.stat(real).st_ctime
+                    if ct > best_ctime:
+                        best_ctime = ct
+                        best_path = real
+                except OSError:
+                    pass
+print(best_path)
+PYEOF
+)"
+fi
+
+if [ -z "$LATEST_ZIP" ]; then
+  echo "Архивы *ai-chat*.zip не найдены (искал в текущей папке, /opt, /root, /tmp, /home)."
+  echo "Загрузи ZIP на сервер и снова запусти: aichat-deploy"
+  exit 1
+fi
+
+UPLOAD_TIME="$(stat -c '%z' "$LATEST_ZIP" 2>/dev/null | cut -d'.' -f1 || date)"
+echo "=================================================="
+echo "Архив:    $LATEST_ZIP"
+echo "Загружен: $UPLOAD_TIME"
+echo "=================================================="
+
+# 3. Распаковываем во временную папку
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+unzip -oq "$LATEST_ZIP" -d "$TMP_DIR"
+
+SRC_DIR="$TMP_DIR"
+if [ ! -f "$SRC_DIR/index.html" ]; then
+  FOUND_HTML="$(find "$TMP_DIR" -maxdepth 2 -type f -name 'index.html' | head -n 1 || true)"
+  if [ -n "$FOUND_HTML" ]; then
+    SRC_DIR="$(dirname "$FOUND_HTML")"
+  else
+    echo "Ошибка: внутри архива не найден index.html!"
+    exit 1
+  fi
+fi
+
+deploy_files() {
+  mkdir -p "$WEB_DIR"
+  if [ -f "$WEB_DIR/index.html" ]; then
+    cp "$WEB_DIR/index.html" "$WEB_DIR/index.html.bak"
+  fi
+  for f in index.html manifest.json icon.svg; do
+    if [ -f "$SRC_DIR/$f" ]; then
+      cp "$SRC_DIR/$f" "$WEB_DIR/$f"
+      chmod 644 "$WEB_DIR/$f"
+    fi
+  done
+  chmod 755 "$WEB_DIR"
+}
+
+# 4. Проверяем, установлен ли чат уже в Caddyfile
+if [ "$RECONFIG" -eq 0 ] && [ -f "$WEB_DIR/index.html" ] && grep -q "AI-CHAT START" "$CADDY_CONF"; then
+  echo "Режим: ОБНОВЛЕНИЕ (Caddy уже настроен — его не трогаю)"
+  deploy_files
+  echo ""
+  echo "ГОТОВО! Интерфейс обновлён без изменения Caddy."
+  echo "Бэкап прошлой версии: $WEB_DIR/index.html.bak"
+  echo "Обнови страницу в браузере (Ctrl+F5)."
+  echo "(Если захочешь сменить/добавить домен: aichat-deploy --reconfig)"
+  exit 0
+fi
+
+# 5. Первичная установка или --reconfig
+echo ""
+echo "Как настроить Caddy?"
+echo "  [1] Добавить НОВЫЙ домен (выпустить SSL + добавить блок в Caddyfile + развернуть чат)"
+echo "  [2] Повесить на существующий домен/субдомен в Caddyfile"
+read -rp "Выбери вариант [1/2] (по умолчанию 1): " MODE
+MODE="${MODE:-1}"
+
+mkdir -p /root/caddy_backups
+BACKUP_CONF="/root/caddy_backups/Caddyfile.backup-$(date +%F-%H-%M-%S)"
+cp "$CADDY_CONF" "$BACKUP_CONF"
+
+if [ "$MODE" = "1" ]; then
+  read -rp "Введи новый домен (например, agema2027.ru): " NEW_DOMAIN
+  NEW_DOMAIN="$(echo "$NEW_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|[[:space:]]||g')"
+  if [ -z "$NEW_DOMAIN" ]; then
+    echo "Ошибка: домен не указан."
+    exit 1
+  fi
+
+  # Автоопределение HTTPS-порта и bind из текущего Caddyfile
+  read -r DETECTED_PORT DETECTED_BIND <<< "$(python3 - "$CADDY_CONF" << 'PYEOF'
+import re, sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    txt = f.read()
+m = re.search(r"https://[^:\s{]+:(\d+)\s*\{", txt)
+port = m.group(1) if m else "443"
+bind = "127.0.0.1" if re.search(r"^\s*bind\s+127\.0\.0\.1\b", txt, re.MULTILINE) else "none"
+print(port, bind)
+PYEOF
+)"
+
+  echo "Найден HTTPS-порт Caddy: ${DETECTED_PORT} (bind: ${DETECTED_BIND})"
+  read -rp "Нажми Enter чтобы оставить порт ${DETECTED_PORT}, или введи свой: " CUSTOM_PORT
+  CADDY_PORT="${CUSTOM_PORT:-$DETECTED_PORT}"
+
+  if ! command -v certbot >/dev/null 2>&1; then
+    echo "Устанавливаю certbot..."
+    apt-get update -qq && apt-get install -y -qq certbot
+  fi
+
+  CERT_PATH="/etc/letsencrypt/live/$NEW_DOMAIN/fullchain.pem"
+  KEY_PATH="/etc/letsencrypt/live/$NEW_DOMAIN/privkey.pem"
+  if [ ! -f "$CERT_PATH" ]; then
+    echo "Выпускаю SSL-сертификат для $NEW_DOMAIN..."
+    ACME_ROOT="$(python3 - "$CADDY_CONF" << 'PYEOF'
+import re, sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    txt = f.read()
+m = re.search(r"acme-challenge[^{]*\{[^}]*root\s+\*\s+(\S+)", txt, re.DOTALL)
+print(m.group(1) if m else "/var/www/certbot")
+PYEOF
+)"
+    mkdir -p "$ACME_ROOT"
+    certbot certonly --webroot -w "$ACME_ROOT" -d "$NEW_DOMAIN" \
+      --non-interactive --agree-tos --register-unsafely-without-email
+  else
+    echo "SSL-сертификат для $NEW_DOMAIN уже существует, использую его."
+  fi
+
+  # Права группе caddy на чтение сертификата
+  chgrp -R caddy /etc/letsencrypt/live /etc/letsencrypt/archive 2>/dev/null || true
+  chmod -R g+rX /etc/letsencrypt/live /etc/letsencrypt/archive 2>/dev/null || true
+
+  BIND_LINE=""
+  [ "$DETECTED_BIND" = "127.0.0.1" ] && BIND_LINE="    bind 127.0.0.1"
+
+  # Добавляем или обновляем блок домена в Caddyfile
+  python3 - "$CADDY_CONF" "$NEW_DOMAIN" "$CADDY_PORT" "$BIND_LINE" "$CERT_PATH" "$KEY_PATH" "$WEB_DIR" << 'PYEOF'
+import re, sys
+conf_path, domain, port, bind_line, cert, key, web_dir = sys.argv[1:8]
+with open(conf_path, "r", encoding="utf-8") as f:
+    txt = f.read()
+
+start_m = f"# AI-CHAT START {domain}"
+end_m   = f"# AI-CHAT END {domain}"
+bind_block = f"{bind_line}\n" if bind_line.strip() else ""
+
+block = f"""{start_m}
+https://{domain}:{port} {{
+{bind_block}    tls {cert} {key} {{
+        protocols tls1.2 tls1.3
+    }}
+    root * {web_dir}
+    try_files {{path}} {{path}}/ /index.html
+    file_server
+}}
+{end_m}"""
+
+if start_m in txt and end_m in txt:
+    txt = re.sub(re.escape(start_m) + r".*?" + re.escape(end_m), lambda _: block, txt, count=1, flags=re.DOTALL)
+else:
+    txt = txt.rstrip() + "\n\n" + block + "\n"
+
+with open(conf_path, "w", encoding="utf-8") as f:
+    f.write(txt)
+PYEOF
+
+  deploy_files
+  if ! caddy validate --config "$CADDY_CONF"; then
+    echo "Ошибка в Caddyfile! Откатываю из бэкапа..."
+    cp "$BACKUP_CONF" "$CADDY_CONF"
+    exit 1
+  fi
+  systemctl restart caddy
+  echo ""
+  echo "=================================================="
+  echo "ГОТОВО! Чат доступен по адресу: https://${NEW_DOMAIN}"
+  echo "Бэкап Caddyfile: ${BACKUP_CONF}"
+  echo "=================================================="
+else
+  # Режим 2: повесить на существующий домен/субдомен из Caddyfile
+  DOMAINS_LIST="$(python3 - "$CADDY_CONF" << 'PYEOF'
+import re, sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    txt = f.read()
+for d in dict.fromkeys(re.findall(r"https://([^:\s{]+)", txt)):
+    print(d)
+PYEOF
+)"
+  if [ -z "$DOMAINS_LIST" ]; then
+    echo "Ошибка: в $CADDY_CONF не найдено ни одного HTTPS-домена."
+    exit 1
+  fi
+  echo "Доступные домены в Caddyfile:"
+  echo "$DOMAINS_LIST" | nl -w2 -s') '
+  read -rp "Введи имя домена из списка (например, sub1.example.com): " TARGET_DOMAIN
+  TARGET_DOMAIN="$(echo "$TARGET_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|[[:space:]]||g')"
+  if [ -z "$TARGET_DOMAIN" ]; then
+    echo "Ошибка: домен не указан."
+    exit 1
+  fi
+
+  python3 - "$CADDY_CONF" "$TARGET_DOMAIN" "$WEB_DIR" << 'PYEOF'
+import re, sys
+conf_path, domain, web_dir = sys.argv[1:4]
+with open(conf_path, "r", encoding="utf-8") as f:
+    txt = f.read()
+
+site_pat = re.compile(r"https://" + re.escape(domain) + r"(?::\d+)?\s*\{")
+m = site_pat.search(txt)
+if not m:
+    print(f"Ошибка: домен {domain} не найден в {conf_path}", file=sys.stderr)
+    sys.exit(2)
+
+b_start = m.start()
+depth = 0
+b_end = None
+for i in range(m.end() - 1, len(txt)):
+    if txt[i] == "{": depth += 1
+    elif txt[i] == "}":
+        depth -= 1
+        if depth == 0:
+            b_end = i + 1
+            break
+
+block = txt[b_start:b_end]
+chat_snippet = f"""    # AI-CHAT START
+    handle {{
+        root * {web_dir}
+        try_files {{path}} {{path}}/ /index.html
+        file_server
+    }}
+    # AI-CHAT END"""
+
+if "# AI-CHAT START" in block and "# AI-CHAT END" in block:
+    new_block = re.sub(r"[ \t]*# AI-CHAT START.*?# AI-CHAT END", lambda _: chat_snippet, block, count=1, flags=re.DOTALL)
+elif re.search(r"[ \t]*handle\s*\{[^}]*root\s+\*\s+/var/www/[^}]*\}", block, re.DOTALL):
+    new_block = re.sub(r"[ \t]*handle\s*\{[^}]*root\s+\*\s+/var/www/[^}]*\}", lambda _: chat_snippet, block, count=1, flags=re.DOTALL)
+elif re.search(r"[ \t]*root\s+\*\s+/var/www/\S+\s*\n\s*file_server", block):
+    new_block = re.sub(r"[ \t]*root\s+\*\s+/var/www/\S+\s*\n\s*file_server", lambda _: chat_snippet, block, count=1)
+else:
+    print(f"Ошибка: не удалось найти блок заглушки внутри {domain}", file=sys.stderr)
+    sys.exit(3)
+
+txt = txt[:b_start] + new_block + txt[b_end:]
+with open(conf_path, "w", encoding="utf-8") as f:
+    f.write(txt)
+PYEOF
+
+  deploy_files
+  if ! caddy validate --config "$CADDY_CONF"; then
+    echo "Ошибка в Caddyfile! Откатываю из бэкапа..."
+    cp "$BACKUP_CONF" "$CADDY_CONF"
+    exit 1
+  fi
+  systemctl restart caddy
+  echo ""
+  echo "=================================================="
+  echo "ГОТОВО! Чат повешен на: https://${TARGET_DOMAIN}"
+  echo "Бэкап Caddyfile: ${BACKUP_CONF}"
+  echo "=================================================="
+fi
