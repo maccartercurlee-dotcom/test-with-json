@@ -19,7 +19,7 @@ for arg in "$@"; do
     --help|-h)
       echo "Использование:"
       echo "  aichat-deploy                  — установка (первый раз) или обновление"
-      echo "  aichat-deploy --reconfig       — добавить новый домен или сменить текущий"
+      echo "  aichat-deploy --reconfig       — сменить путь или домен"
       echo "  aichat-deploy /путь/файл.zip   — установить/обновить из конкретного архива"
       exit 0
       ;;
@@ -139,16 +139,17 @@ if [ "$RECONFIG" -eq 0 ] && [ -f "$WEB_DIR/index.html" ] && grep -q "AI-CHAT STA
   echo "ГОТОВО! Интерфейс обновлён без изменения Caddy."
   echo "Бэкап прошлой версии: $WEB_DIR/index.html.bak"
   echo "Обнови страницу в браузере (Ctrl+F5)."
-  echo "(Если захочешь сменить/добавить домен: aichat-deploy --reconfig)"
+  echo "(Если захочешь сменить путь/домен: aichat-deploy --reconfig)"
   exit 0
 fi
 
 # 5. Первичная установка или --reconfig
 echo ""
 echo "Как настроить Caddy?"
-echo "  [1] Добавить НОВЫЙ домен (выпустить SSL + добавить блок в Caddyfile + развернуть чат)"
-echo "  [2] Повесить на существующий домен/субдомен в Caddyfile"
-read -rp "Выбери вариант [1/2] (по умолчанию 1): " MODE
+echo "  [1] На ОСНОВНОЙ домен по пути (например, https://domain.com/chat/) — не трогает сайт и 3x-ui"
+echo "  [2] Добавить НОВЫЙ домен (выпустить SSL + создать блок в Caddyfile)"
+echo "  [3] Повесить в корень существующего домена/субдомена"
+read -rp "Выбери вариант [1/2/3] (по умолчанию 1): " MODE
 MODE="${MODE:-1}"
 
 mkdir -p /root/caddy_backups
@@ -156,14 +157,115 @@ BACKUP_CONF="/root/caddy_backups/Caddyfile.backup-$(date +%F-%H-%M-%S)"
 cp "$CADDY_CONF" "$BACKUP_CONF"
 
 if [ "$MODE" = "1" ]; then
-  read -rp "Введи новый домен (например, agema2027.ru): " NEW_DOMAIN
-  NEW_DOMAIN="$(echo "$NEW_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|[[:space:]]||g')"
-  if [ -z "$NEW_DOMAIN" ]; then
-    echo "Ошибка: домен не указан."
+  # Автоопределение основного домена из Caddyfile
+  DETECTED_DOMAIN="$(python3 - "$CADDY_CONF" << 'PYEOF'
+import re, sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    txt = f.read()
+m = re.search(r"#\s*HTTPS:\s*ОСНОВНОЙ ДОМЕН.*?https://([^:\s{]+)", txt, re.DOTALL)
+if not m:
+    m = re.search(r"https://([^:\s{]+)", txt)
+print(m.group(1).strip() if m else "")
+PYEOF
+)"
+  if [ -n "$DETECTED_DOMAIN" ]; then
+    read -rp "Основной домен [${DETECTED_DOMAIN}]: " RAW_DOMAIN
+    TARGET_DOMAIN="${RAW_DOMAIN:-$DETECTED_DOMAIN}"
+  else
+    read -rp "Введи основной домен (например, example.com): " TARGET_DOMAIN
+  fi
+  TARGET_DOMAIN="$(echo "$TARGET_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|[[:space:]]||g')"
+  [ -z "$TARGET_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
+
+  read -rp "Введи путь для чата (например, chat или /ai) [chat]: " RAW_PATH
+  RAW_PATH="${RAW_PATH:-chat}"
+  CHAT_PATH="/$(echo "$RAW_PATH" | sed 's|^/*||; s|/*$||')"
+  if [ "$CHAT_PATH" = "/" ]; then
+    echo "Ошибка: путь не может быть пустым или '/'."
     exit 1
   fi
 
-  # Автоопределение HTTPS-порта и bind из текущего Caddyfile
+  python3 - "$CADDY_CONF" "$TARGET_DOMAIN" "$CHAT_PATH" "$WEB_DIR" << 'PYEOF'
+import re, sys
+conf_path, domain, chat_path, web_dir = sys.argv[1:5]
+with open(conf_path, "r", encoding="utf-8") as f:
+    txt = f.read()
+
+site_pat = re.compile(r"https://" + re.escape(domain) + r"(?::\d+)?\s*\{")
+m = site_pat.search(txt)
+if not m:
+    print(f"Ошибка: домен {domain} не найден в {conf_path}", file=sys.stderr)
+    sys.exit(2)
+
+b_start = m.start()
+depth = 0
+b_end = None
+for i in range(m.end() - 1, len(txt)):
+    if txt[i] == "{": depth += 1
+    elif txt[i] == "}":
+        depth -= 1
+        if depth == 0:
+            b_end = i + 1
+            break
+
+block = txt[b_start:b_end]
+chat_snippet = f"""    # AI-CHAT START
+    redir {chat_path} {chat_path}/ 308
+    handle_path {chat_path}/* {{
+        root * {web_dir}
+        try_files {{path}} {{path}}/ /index.html
+        file_server
+    }}
+    # AI-CHAT END"""
+
+if "# AI-CHAT START" in block and "# AI-CHAT END" in block:
+    new_block = re.sub(
+        r"[ \t]*# AI-CHAT START.*?# AI-CHAT END",
+        lambda _: chat_snippet,
+        block,
+        count=1,
+        flags=re.DOTALL,
+    )
+elif "# >>> UZD-WEB-STATION START >>>" in block:
+    new_block = block.replace(
+        "    # >>> UZD-WEB-STATION START >>>",
+        chat_snippet + "\n    # >>> UZD-WEB-STATION START >>>",
+        1,
+    )
+else:
+    # Вставляем перед последним fallback-блоком `handle {`
+    fallback_matches = list(re.finditer(r"^[ \t]*handle\s*\{", block, re.MULTILINE))
+    if fallback_matches:
+        pos = fallback_matches[-1].start()
+        new_block = block[:pos] + chat_snippet + "\n" + block[pos:]
+    else:
+        # Вставляем перед закрывающей скобкой блока домена
+        new_block = block[:-1] + "\n" + chat_snippet + "\n}"
+
+txt = txt[:b_start] + new_block + txt[b_end:]
+with open(conf_path, "w", encoding="utf-8") as f:
+    f.write(txt)
+PYEOF
+
+  deploy_files
+  if ! caddy validate --config "$CADDY_CONF"; then
+    echo "Ошибка в Caddyfile! Откатываю из бэкапа..."
+    cp "$BACKUP_CONF" "$CADDY_CONF"
+    exit 1
+  fi
+  systemctl restart caddy
+  echo ""
+  echo "=================================================="
+  echo "ГОТОВО! Чат доступен по адресу: https://${TARGET_DOMAIN}${CHAT_PATH}/"
+  echo "Основной сайт и 3x-ui не затронуты."
+  echo "Бэкап Caddyfile: ${BACKUP_CONF}"
+  echo "=================================================="
+
+elif [ "$MODE" = "2" ]; then
+  read -rp "Введи новый домен (например, agema2027.ru): " NEW_DOMAIN
+  NEW_DOMAIN="$(echo "$NEW_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|[[:space:]]||g')"
+  [ -z "$NEW_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
+
   read -r DETECTED_PORT DETECTED_BIND <<< "$(python3 - "$CADDY_CONF" << 'PYEOF'
 import re, sys
 with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
@@ -203,14 +305,12 @@ PYEOF
     echo "SSL-сертификат для $NEW_DOMAIN уже существует, использую его."
   fi
 
-  # Права группе caddy на чтение сертификата
   chgrp -R caddy /etc/letsencrypt/live /etc/letsencrypt/archive 2>/dev/null || true
   chmod -R g+rX /etc/letsencrypt/live /etc/letsencrypt/archive 2>/dev/null || true
 
   BIND_LINE=""
   [ "$DETECTED_BIND" = "127.0.0.1" ] && BIND_LINE="    bind 127.0.0.1"
 
-  # Добавляем или обновляем блок домена в Caddyfile
   python3 - "$CADDY_CONF" "$NEW_DOMAIN" "$CADDY_PORT" "$BIND_LINE" "$CERT_PATH" "$KEY_PATH" "$WEB_DIR" << 'PYEOF'
 import re, sys
 conf_path, domain, port, bind_line, cert, key, web_dir = sys.argv[1:8]
@@ -253,8 +353,8 @@ PYEOF
   echo "ГОТОВО! Чат доступен по адресу: https://${NEW_DOMAIN}"
   echo "Бэкап Caddyfile: ${BACKUP_CONF}"
   echo "=================================================="
+
 else
-  # Режим 2: повесить на существующий домен/субдомен из Caddyfile
   DOMAINS_LIST="$(python3 - "$CADDY_CONF" << 'PYEOF'
 import re, sys
 with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
@@ -263,18 +363,12 @@ for d in dict.fromkeys(re.findall(r"https://([^:\s{]+)", txt)):
     print(d)
 PYEOF
 )"
-  if [ -z "$DOMAINS_LIST" ]; then
-    echo "Ошибка: в $CADDY_CONF не найдено ни одного HTTPS-домена."
-    exit 1
-  fi
+  [ -z "$DOMAINS_LIST" ] && { echo "Ошибка: в $CADDY_CONF не найдено ни одного HTTPS-домена."; exit 1; }
   echo "Доступные домены в Caddyfile:"
   echo "$DOMAINS_LIST" | nl -w2 -s') '
-  read -rp "Введи имя домена из списка (например, sub1.example.com): " TARGET_DOMAIN
+  read -rp "Введи имя домена из списка: " TARGET_DOMAIN
   TARGET_DOMAIN="$(echo "$TARGET_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|[[:space:]]||g')"
-  if [ -z "$TARGET_DOMAIN" ]; then
-    echo "Ошибка: домен не указан."
-    exit 1
-  fi
+  [ -z "$TARGET_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
 
   python3 - "$CADDY_CONF" "$TARGET_DOMAIN" "$WEB_DIR" << 'PYEOF'
 import re, sys
