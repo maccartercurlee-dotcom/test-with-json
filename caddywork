@@ -222,7 +222,9 @@ MARKER_END   = "# <<< UZD-WEB-STATION END <<<"
 uzd_block = f"""    {MARKER_START}
     handle /robots.txt {{
         header Content-Type "text/plain; charset=utf-8"
-        respond "User-agent: *\\nDisallow: /\\n" 200
+        respond `User-agent: *
+Disallow: /
+` 200
     }}
 
     handle /static/* {{
@@ -310,11 +312,11 @@ PYEOF
 if ! caddy validate --config "$CADDY_CONF"; then
     echo -e "${RED}[ОШИБКА] Проверка caddy validate не прошла! Откатываем конфиг из бэкапа...${NC}"
     cp "$BACKUP_CONF" "$CADDY_CONF"
-    caddy validate --config "$CADDY_CONF" && (systemctl reload caddy || systemctl restart caddy) || true
+    caddy validate --config "$CADDY_CONF" && systemctl restart caddy || true
     exit 1
 fi
 
-systemctl reload caddy || systemctl restart caddy
+systemctl restart caddy
 
 # ============================================================
 #  8. ФИНАЛЬНАЯ ПРОВЕРКА ДОСТУПНОСТИ
