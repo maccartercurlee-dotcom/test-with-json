@@ -1,8 +1,3 @@
-
-
-
-SH icon
-caddywork
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -394,4 +389,3 @@ echo ""
 echo -e "${YELLOW}Важно:${NC} если позже снова прогоните VPN-скрипт (он перезаписывает Caddyfile),"
 echo "просто запустите этот скрипт ещё раз (можно даже без ZIP) — он за 3 секунды вернёт станцию на домен."
 echo "Бэкап старого конфига Caddy сохранён в: ${BACKUP_CONF}"
-Automating release fetching via public GitHub API endpoints
