@@ -94,10 +94,19 @@ PYEOF
 )"
 fi
 
+DEFAULT_ZIP_URL="https://github.com/maccartercurlee-dotcom/test-with-json/releases/download/v10/ai-chat-installer-v10.5.1-universal.zip"
+DEFAULT_ZIP_PATH="/opt/ai-chat-installer-v10.5.1-universal.zip"
+
 if [ -z "$LATEST_ZIP" ]; then
-  echo "Архивы *ai-chat*.zip не найдены (искал в текущей папке, /opt, /root, /tmp, /home)."
-  echo "Загрузи ZIP на сервер и снова запусти: aichat-deploy"
-  exit 1
+  echo "Локальный архив *ai-chat*.zip не найден — скачиваю с GitHub Releases..."
+  mkdir -p /opt
+  if curl -fSL -o "$DEFAULT_ZIP_PATH" "$DEFAULT_ZIP_URL"; then
+    LATEST_ZIP="$DEFAULT_ZIP_PATH"
+  else
+    echo "Ошибка: не удалось скачать архив с GitHub ($DEFAULT_ZIP_URL)."
+    echo "Загрузи ZIP на сервер вручную и снова запусти: aichat-deploy"
+    exit 1
+  fi
 fi
 
 UPLOAD_TIME="$(stat -c '%z' "$LATEST_ZIP" 2>/dev/null | cut -d'.' -f1 || date)"
