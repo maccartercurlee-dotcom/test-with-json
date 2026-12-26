@@ -615,6 +615,13 @@ if [ "$IS_UPDATE" -eq 0 ]; then
 fi
 systemctl restart x-ui
 sleep 3
+
+# Удобная команда `panel` для вывода полного адреса панели 3x-ui
+cat > /usr/local/bin/panel <<'PANELCMD'
+#!/bin/sh
+sqlite3 /etc/x-ui/x-ui.db "SELECT 'https://' || (SELECT value FROM settings WHERE key='subDomain' LIMIT 1) || (SELECT value FROM settings WHERE key='webBasePath' LIMIT 1);"
+PANELCMD
+chmod +x /usr/local/bin/panel
 # Проверка подписки
 VERIFY_PORT="$CADDY_LISTEN_PORT"
 echo ""
@@ -641,6 +648,7 @@ else
     echo "Пароль:   $PANEL_PASS"
 fi
 echo "Панель:        https://${DOMAIN}${WEB_PATH}"
+echo "Команда panel: выводит полный адрес панели в любой момент"
 echo "Подписки:      https://${DOMAIN}${SUB_PATH}"
 echo "Подписки JSON: https://${DOMAIN}${SUB_JSON_PATH}"
 echo ""
