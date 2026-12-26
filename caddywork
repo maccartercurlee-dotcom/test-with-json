@@ -1,349 +1,647 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-CYAN='\033[0;36m'
-NC='\033[0m'
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
-    echo -e "${RED}Запустите скрипт от имени root: sudo bash $0 [путь_к_архиву.zip]${NC}"
-    exit 1
+  echo "Ошибка: запусти от root (например: sudo aichat-deploy)"
+  exit 1
 fi
 
-APP_DIR="/opt/uzd_web"
-SERVICE_NAME="uzd-web"
-BACKEND_PORT="8010"
-WORKERS="2"
+WEB_DIR="/var/www/ai-chat"
 CADDY_CONF="/etc/caddy/Caddyfile"
+SEARX_DIR="/opt/searxng"
+SEARX_PORT="${SEARX_PORT:-8888}"
+RECONFIG=0
+SKIP_SEARCH=0
+CUSTOM_ZIP=""
 
-echo -e "${GREEN}======================================================================${NC}"
-echo -e "${GREEN}  УСТАНОВКА / ОБНОВЛЕНИЕ UZD CLINIC SUITE НА ОСНОВНОЙ ДОМЕН (3x-ui)${NC}"
-echo -e "${GREEN}  Совместим со скриптом VLESS XHTTP Reality + Hysteria2 + Caddy${NC}"
-echo -e "${GREEN}======================================================================${NC}"
-echo ""
+for arg in "$@"; do
+  case "$arg" in
+    --reconfig|-r) RECONFIG=1 ;;
+    --no-search) SKIP_SEARCH=1 ;;
+    *.zip) CUSTOM_ZIP="$arg" ;;
+    --help|-h)
+      echo "Использование:"
+      echo "  aichat-deploy                  — автоустановка (Чат + SearXNG + Exa/Serper) или обновление"
+      echo "  aichat-deploy --reconfig       — сменить путь/домен или перенастроить Caddyfile"
+      echo "  aichat-deploy --no-search      — установить без Docker/SearXNG"
+      echo "  aichat-deploy /путь/файл.zip   — установить/обновить из конкретного архива"
+      exit 0
+      ;;
+  esac
+done
 
-# ============================================================
-#  1. ПРОВЕРКА CADDY-КОНФИГА ОТ ОСНОВНОГО VPN-СКРИПТА
-# ============================================================
+# 1. Проверка зависимостей
+if ! command -v unzip >/dev/null 2>&1; then
+  echo "Устанавливаю unzip..."
+  apt-get update -qq && apt-get install -y -qq unzip
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Ошибка: на сервере не найден python3."
+  exit 1
+fi
+if ! command -v caddy >/dev/null 2>&1; then
+  echo "Ошибка: Caddy не установлен на этом сервере."
+  exit 1
+fi
 if [ ! -f "$CADDY_CONF" ]; then
-    echo -e "${RED}[ОШИБКА] Не найден файл $CADDY_CONF!${NC}"
-    echo -e "${YELLOW}Сначала запустите ваш основной VPN-скрипт (3x-ui + Caddy), чтобы он настроил домен, SSL и Caddyfile.${NC}"
-    exit 1
+  echo "Ошибка: не найден файл $CADDY_CONF."
+  exit 1
 fi
 
-# Автоопределение основного домена из Caddyfile
-DETECTED_DOMAIN=$(python3 - "$CADDY_CONF" <<'PYEOF'
+# 2. Ищем самый свежий архив *ai-chat*.zip
+if [ -n "$CUSTOM_ZIP" ]; then
+  if [ ! -f "$CUSTOM_ZIP" ]; then
+    echo "Ошибка: файл не найден: $CUSTOM_ZIP"
+    exit 1
+  fi
+  LATEST_ZIP="$CUSTOM_ZIP"
+else
+  LATEST_ZIP="$(python3 - << 'PYEOF'
+import os
+roots = [os.getcwd(), "/opt", "/root", "/tmp", "/home"]
+seen = set()
+best_path = ""
+best_ctime = -1.0
+for root in roots:
+    if not os.path.isdir(root):
+        continue
+    root_real = os.path.realpath(root)
+    base_depth = root_real.rstrip("/").count("/")
+    for cur, dirs, files in os.walk(root_real):
+        depth = cur.rstrip("/").count("/") - base_depth
+        if depth >= 3:
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("proc", "sys", "dev")]
+        for f in files:
+            low = f.lower()
+            if low.endswith(".zip") and ("ai-chat" in low or "aichat" in low):
+                full = os.path.join(cur, f)
+                real = os.path.realpath(full)
+                if real in seen:
+                    continue
+                seen.add(real)
+                try:
+                    ct = os.stat(real).st_ctime
+                    if ct > best_ctime:
+                        best_ctime = ct
+                        best_path = real
+                except OSError:
+                    pass
+print(best_path)
+PYEOF
+)"
+fi
+
+if [ -z "$LATEST_ZIP" ]; then
+  echo "Архивы *ai-chat*.zip не найдены (искал в текущей папке, /opt, /root, /tmp, /home)."
+  echo "Загрузи ZIP на сервер и снова запусти: aichat-deploy"
+  exit 1
+fi
+
+UPLOAD_TIME="$(stat -c '%z' "$LATEST_ZIP" 2>/dev/null | cut -d'.' -f1 || date)"
+echo "=================================================="
+echo "Архив:    $LATEST_ZIP"
+echo "Загружен: $UPLOAD_TIME"
+echo "=================================================="
+
+# 3. Распаковываем во временную папку
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+unzip -oq "$LATEST_ZIP" -d "$TMP_DIR"
+
+SRC_DIR="$TMP_DIR"
+if [ ! -f "$SRC_DIR/index.html" ]; then
+  FOUND_HTML="$(find "$TMP_DIR" -maxdepth 2 -type f -name 'index.html' | head -n 1 || true)"
+  if [ -n "$FOUND_HTML" ]; then
+    SRC_DIR="$(dirname "$FOUND_HTML")"
+  else
+    echo "Ошибка: внутри архива не найден index.html!"
+    exit 1
+  fi
+fi
+
+deploy_files() {
+  mkdir -p "$WEB_DIR"
+  if [ -f "$WEB_DIR/index.html" ]; then
+    cp "$WEB_DIR/index.html" "$WEB_DIR/index.html.bak"
+  fi
+  for f in index.html manifest.json icon.svg; do
+    if [ -f "$SRC_DIR/$f" ]; then
+      cp "$SRC_DIR/$f" "$WEB_DIR/$f"
+      chmod 644 "$WEB_DIR/$f"
+    fi
+  done
+  chmod 755 "$WEB_DIR"
+}
+
+# Функция автонастройки Docker + SearXNG
+SEARCH_TOKEN=""
+setup_searxng() {
+  local base_url="$1"
+  if [ "$SKIP_SEARCH" -eq 1 ]; then
+    echo "Пропускаю установку SearXNG (--no-search)."
+    return 0
+  fi
+
+  echo ""
+  echo "[Поиск] Настраиваю безлимитный SearXNG (Docker)..."
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "  -> Устанавливаю Docker..."
+    apt-get update -qq && apt-get install -y -qq docker.io curl
+    systemctl enable --now docker >/dev/null 2>&1 || true
+  else
+    systemctl start docker >/dev/null 2>&1 || true
+  fi
+
+  if ! docker info >/dev/null 2>&1; then
+    echo "  -> Предупреждение: Docker не запустился на этом VPS. Пропускаю SearXNG."
+    return 0
+  fi
+
+  mkdir -p "$SEARX_DIR"
+  if [ -f "${SEARX_DIR}/token.txt" ] && [ -s "${SEARX_DIR}/token.txt" ]; then
+    SEARCH_TOKEN="$(tr -d '\r\n ' < "${SEARX_DIR}/token.txt")"
+  else
+    SEARCH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+    printf '%s\n' "$SEARCH_TOKEN" > "${SEARX_DIR}/token.txt"
+    chmod 600 "${SEARX_DIR}/token.txt"
+  fi
+
+  # Если контейнер searxng уже работает и отвечает — не пересоздаём зря
+  if docker ps --format '{{.Names}}' | grep -qx 'searxng'; then
+    EXISTING_PORT="$(docker port searxng 8080/tcp 2>/dev/null | head -n1 | awk -F: '{print $NF}' || true)"
+    if [ -n "$EXISTING_PORT" ]; then
+      SEARX_PORT="$EXISTING_PORT"
+      echo "  -> Контейнер searxng уже работает на 127.0.0.1:${SEARX_PORT}."
+      return 0
+    fi
+  fi
+
+  if docker ps -a --format '{{.Names}}' | grep -qx 'searxng'; then
+    docker rm -f searxng >/dev/null 2>&1 || true
+  fi
+
+  SEARX_PORT="$(python3 - "$SEARX_PORT" << 'PYEOF'
+import socket, sys
+start = int(sys.argv[1])
+for p in range(start, start + 30):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if s.connect_ex(("127.0.0.1", p)) != 0:
+            print(p)
+            sys.exit(0)
+print(start)
+PYEOF
+)"
+
+  SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+  cat << SEARXEOF > "${SEARX_DIR}/settings.yml"
+use_default_settings: true
+
+general:
+  instance_name: "AI Chat Search"
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  formats:
+    - html
+    - json
+
+server:
+  secret_key: "${SECRET_KEY}"
+  limiter: false
+  image_proxy: false
+  public_instance: false
+
+outgoing:
+  request_timeout: 6.0
+  max_request_timeout: 10.0
+  pool_connections: 100
+  pool_maxsize: 20
+SEARXEOF
+
+  chmod 777 "$SEARX_DIR"
+  chmod 644 "${SEARX_DIR}/settings.yml"
+
+  echo "  -> Запускаю контейнер searxng на 127.0.0.1:${SEARX_PORT}..."
+  docker pull -q searxng/searxng:latest >/dev/null 2>&1 || docker pull searxng/searxng:latest
+  docker run -d \
+    --name searxng \
+    --restart unless-stopped \
+    -p "127.0.0.1:${SEARX_PORT}:8080" \
+    -v "${SEARX_DIR}:/etc/searxng:rw" \
+    -e "SEARXNG_BASE_URL=${base_url}" \
+    searxng/searxng:latest >/dev/null
+
+  for _ in $(seq 1 25); do
+    if python3 - "$SEARX_PORT" << 'PYEOF' >/dev/null 2>&1
+import urllib.request, json, sys
+url = f"http://127.0.0.1:{sys.argv[1]}/search?q=linux&format=json"
+req = urllib.request.Request(url, headers={"User-Agent": "AI-Chat-Healthcheck"})
+with urllib.request.urlopen(req, timeout=3) as r:
+    assert "results" in json.loads(r.read().decode("utf-8"))
+PYEOF
+    then
+      echo "  -> SearXNG готов (JSON OK)!"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "  -> Контейнер SearXNG запущен (прогревается в фоне)."
+}
+
+# 4. Проверяем, установлен ли чат уже в Caddyfile (включая поиск)
+if [ "$RECONFIG" -eq 0 ] && [ -f "$WEB_DIR/index.html" ] && grep -q "AI-CHAT START" "$CADDY_CONF" && { [ "$SKIP_SEARCH" -eq 1 ] || grep -q "SEARXNG START" "$CADDY_CONF"; }; then
+  echo "Режим: ОБНОВЛЕНИЕ (Caddy и поиск уже настроены — конфиг не трогаю)"
+  deploy_files
+  echo ""
+  echo "ГОТОВО! Интерфейс обновлён без изменения Caddy."
+  echo "Бэкап прошлой версии: $WEB_DIR/index.html.bak"
+  if [ -f "${SEARX_DIR}/token.txt" ]; then
+    echo "Токен SearXNG: $(tr -d '\r\n ' < "${SEARX_DIR}/token.txt")"
+  fi
+  echo "Обнови страницу в браузере (Ctrl+F5)."
+  echo "(Если захочешь сменить путь/домен: aichat-deploy --reconfig)"
+  exit 0
+fi
+
+# 5. Первичная установка или --reconfig
+echo ""
+echo "Как настроить Caddy?"
+echo "  [1] На ОСНОВНОЙ домен по пути (например, https://domain.com/chat/) — не трогает сайт и 3x-ui"
+echo "  [2] Добавить НОВЫЙ домен (выпустить SSL + создать блок в Caddyfile)"
+echo "  [3] Повесить в корень существующего домена/субдомена"
+read -rp "Выбери вариант [1/2/3] (по умолчанию 1): " MODE
+MODE="${MODE:-1}"
+
+mkdir -p /root/caddy_backups
+BACKUP_CONF="/root/caddy_backups/Caddyfile.backup-$(date +%F-%H-%M-%S)"
+cp "$CADDY_CONF" "$BACKUP_CONF"
+
+if [ "$MODE" = "1" ]; then
+  DETECTED_DOMAIN="$(python3 - "$CADDY_CONF" << 'PYEOF'
 import re, sys
 with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
     txt = f.read()
 m = re.search(r"#\s*HTTPS:\s*ОСНОВНОЙ ДОМЕН.*?https://([^:\s{]+)", txt, re.DOTALL)
 if not m:
     m = re.search(r"https://([^:\s{]+)", txt)
-if m:
-    print(m.group(1).strip())
+print(m.group(1).strip() if m else "")
 PYEOF
-)
+)"
+  if [ -n "$DETECTED_DOMAIN" ]; then
+    read -rp "Основной домен [${DETECTED_DOMAIN}]: " RAW_DOMAIN
+    TARGET_DOMAIN="${RAW_DOMAIN:-$DETECTED_DOMAIN}"
+  else
+    read -rp "Введи основной домен (например, example.com): " TARGET_DOMAIN
+  fi
+  TARGET_DOMAIN="$(echo "$TARGET_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|[[:space:]]||g')"
+  [ -z "$TARGET_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
 
-if [ -n "$DETECTED_DOMAIN" ]; then
-    echo -e "Обнаружен основной домен из Caddy: ${CYAN}${DETECTED_DOMAIN}${NC}"
-    read -rp "Использовать домен [${DETECTED_DOMAIN}]: " RAW_DOMAIN
-    DOMAIN="${RAW_DOMAIN:-$DETECTED_DOMAIN}"
-else
-    read -rp "Введите основной домен (например, example.com): " RAW_DOMAIN
-    DOMAIN="$RAW_DOMAIN"
-fi
-DOMAIN=$(echo "$DOMAIN" | tr -cd 'a-zA-Z0-9.-' | sed 's/^\.*//;s/\.*$//')
-[ -z "$DOMAIN" ] && { echo -e "${RED}Домен не указан!${NC}"; exit 1; }
+  read -rp "Введи путь для чата (например, chat или ai) [chat]: " RAW_PATH
+  RAW_PATH="${RAW_PATH:-chat}"
+  CHAT_PATH="/$(echo "$RAW_PATH" | sed 's|^/*||; s|/*$||')"
+  [ "$CHAT_PATH" = "/" ] && { echo "Ошибка: путь не может быть пустым или '/'."; exit 1; }
 
-# ============================================================
-#  2. ПОИСК ИЛИ ВЫБОР ZIP-АРХИВА СТАНЦИИ
-# ============================================================
-ZIP_PATH="${1:-}"
+  setup_searxng "https://${TARGET_DOMAIN}${CHAT_PATH}/searxng/"
 
-if [ -z "$ZIP_PATH" ]; then
-    AUTO_ZIP=$(find /opt /root "$(pwd)" -maxdepth 2 -type f \( -iname "*UZD*Clinic*.zip" -o -iname "*uzd_clinic*.zip" \) -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)
-    if [ -n "$AUTO_ZIP" ] && [ -f "$AUTO_ZIP" ]; then
-        echo -e "Найден свежий архив станции: ${CYAN}${AUTO_ZIP}${NC}"
-        read -rp "Путь к ZIP-архиву [${AUTO_ZIP}]: " USER_ZIP
-        ZIP_PATH="${USER_ZIP:-$AUTO_ZIP}"
-    elif [ -f "${APP_DIR}/server.py" ]; then
-        echo -e "${YELLOW}ZIP-архив не найден, но станция уже установлена в ${APP_DIR}.${NC}"
-        read -rp "Введите путь к новому ZIP (или Enter — просто перепривязать Caddy к ${APP_DIR}): " USER_ZIP
-        ZIP_PATH="${USER_ZIP:-}"
-    else
-        read -rp "Укажите полный путь к ZIP-архиву (например, /opt/UZD_Clinic_Suite_2026-12-14_07-36.zip): " USER_ZIP
-        ZIP_PATH="$USER_ZIP"
-    fi
-fi
-
-# Убираем случайные кавычки/пробелы
-ZIP_PATH=$(echo "$ZIP_PATH" | sed "s/^['\" ]*//;s/['\" ]*$//")
-
-if [ -n "$ZIP_PATH" ] && [ ! -f "$ZIP_PATH" ]; then
-    echo -e "${RED}[ОШИБКА] Файл не найден: ${ZIP_PATH}${NC}"
-    echo -e "${YELLOW}Загрузите ZIP-архив в /opt на сервере и запустите скрипт снова.${NC}"
-    exit 1
-fi
-
-if [ -z "$ZIP_PATH" ] && [ ! -f "${APP_DIR}/server.py" ]; then
-    echo -e "${RED}[ОШИБКА] Не указан ZIP-архив и не найдена установленная станция в ${APP_DIR}.${NC}"
-    exit 1
-fi
-
-echo ""
-echo -e "${GREEN}Параметры установки:${NC}"
-echo "  Основной домен:  https://${DOMAIN}/"
-echo "  Папка станции:   ${APP_DIR}"
-echo "  Внутренний порт: 127.0.0.1:${BACKEND_PORT}"
-echo "  Архив ZIP:       ${ZIP_PATH:-(без распаковки — только перенастройка Caddy/сервиса)}"
-echo ""
-
-# ============================================================
-#  3. СИСТЕМНЫЕ ЗАВИСИМОСТИ (PYTHON + ШРИФТЫ PDF + UNZIP)
-# ============================================================
-echo -e "${YELLOW}[1/6] Установка системных пакетов (Python venv, шрифты PDF DejaVu, unzip)...${NC}"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq unzip python3 python3-venv python3-pip fonts-dejavu-core curl
-
-# ============================================================
-#  4. РАСПАКОВКА ВЕБ-СТАНЦИИ В /opt/uzd_web
-# ============================================================
-echo -e "${YELLOW}[2/6] Подготовка файлов станции в ${APP_DIR}...${NC}"
-mkdir -p "$APP_DIR"
-
-if [ -n "$ZIP_PATH" ]; then
-    TMP_DIR="$(mktemp -d /tmp/uzd_install_XXXXXX)"
-    trap 'rm -rf "${TMP_DIR}"' EXIT
-    unzip -q "$ZIP_PATH" -d "$TMP_DIR"
-
-    SERVER_PY="$(find "$TMP_DIR" -maxdepth 3 -name 'server.py' -print -quit)"
-    if [ -z "$SERVER_PY" ] || [ ! -f "$SERVER_PY" ]; then
-        echo -e "${RED}[ОШИБКА] Внутри архива ${ZIP_PATH} не найден файл server.py!${NC}"
-        exit 1
-    fi
-    SRC_DIR="$(dirname "$SERVER_PY")"
-    cp -rf "${SRC_DIR}"/* "${APP_DIR}/"
-    echo -e "${GREEN}  -> Файлы веб-станции обновлены из ${ZIP_PATH}${NC}"
-fi
-
-chmod 755 "${APP_DIR}"
-chmod -R a+rX "${APP_DIR}/static"
-chmod +x "${APP_DIR}/install_vps.sh" "${APP_DIR}/update_vps.sh" 2>/dev/null || true
-
-# ============================================================
-#  5. PYTHON VENV, ЗАВИСИМОСТИ И ПРОВЕРКА ПРОТОКОЛОВ
-# ============================================================
-echo -e "${YELLOW}[3/6] Настройка Python venv и проверка протоколов + PDF-шрифтов...${NC}"
-if [ ! -d "${APP_DIR}/venv" ]; then
-    python3 -m venv "${APP_DIR}/venv"
-fi
-"${APP_DIR}/venv/bin/pip" install --upgrade pip -q
-"${APP_DIR}/venv/bin/pip" install -r "${APP_DIR}/requirements.txt" -q
-
-(
-    cd "$APP_DIR"
-    "${APP_DIR}/venv/bin/python" -c "
-import web_engine, uzd_core
-mods = web_engine.load_protocols()
-fonts = uzd_core._register_cyrillic_pdf_fonts()
-print(f'  -> Загружено протоколов: {len(mods)} | Шрифты PDF: {fonts}')
-assert len(mods) >= 39, f'Ожидалось >= 39 протоколов, загружено {len(mods)}'
-assert fonts is not None, 'Кириллический TTF-шрифт для PDF не найден!'
-"
-)
-
-# ============================================================
-#  6. SYSTEMD-СЕРВИС (127.0.0.1:8010)
-# ============================================================
-echo -e "${YELLOW}[4/6] Настройка фонового сервиса systemd (${SERVICE_NAME}.service)...${NC}"
-cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
-[Unit]
-Description=UZD Clinic Web Station (FastAPI/Uvicorn)
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=${APP_DIR}
-Environment="PYTHONUNBUFFERED=1"
-Environment="UZD_DOMAIN=${DOMAIN}"
-ExecStart=${APP_DIR}/venv/bin/uvicorn server:app --host 127.0.0.1 --port ${BACKEND_PORT} --workers ${WORKERS} --proxy-headers --no-access-log
-Restart=always
-RestartSec=3
-NoNewPrivileges=true
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
-systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1 || true
-systemctl restart "${SERVICE_NAME}"
-
-HEALTH_OK=0
-for _ in 1 2 3 4 5 6 7 8; do
-    if curl -fsS "http://127.0.0.1:${BACKEND_PORT}/api/health" >/dev/null 2>&1; then
-        HEALTH_OK=1
-        break
-    fi
-    sleep 1
-done
-
-if [ "$HEALTH_OK" -ne 1 ]; then
-    echo -e "${RED}[ОШИБКА] Сервис ${SERVICE_NAME} не ответил на 127.0.0.1:${BACKEND_PORT}!${NC}"
-    journalctl -u "${SERVICE_NAME}" -n 25 --no-pager || true
-    exit 1
-fi
-echo -e "${GREEN}  -> Бэкенд отвечает: $(curl -fsS "http://127.0.0.1:${BACKEND_PORT}/api/health")${NC}"
-
-# ============================================================
-#  7. АККУРАТНАЯ ПОДМЕНА ЗАГЛУШКИ В /etc/caddy/Caddyfile
-#     (3x-ui панель, подписки, Reality, Hysteria2 и субдомены НЕ ТРОГАЕМ!)
-# ============================================================
-echo -e "${YELLOW}[5/6] Подключение станции к основному домену ${DOMAIN} в Caddy...${NC}"
-mkdir -p /root/caddy_backups
-BACKUP_CONF="/root/caddy_backups/Caddyfile.backup-$(date +%F-%H-%M-%S)"
-cp "$CADDY_CONF" "$BACKUP_CONF"
-
-python3 - "$CADDY_CONF" "$DOMAIN" "$APP_DIR" "$BACKEND_PORT" <<'PYEOF'
+  python3 - "$CADDY_CONF" "$TARGET_DOMAIN" "$CHAT_PATH" "$WEB_DIR" "$SEARX_PORT" "$SEARCH_TOKEN" << 'PYEOF'
 import re, sys
-
-conf_path, domain, app_dir, port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-
+conf_path, domain, chat_path, web_dir, searx_port, token = sys.argv[1:7]
 with open(conf_path, "r", encoding="utf-8") as f:
     txt = f.read()
 
-MARKER_START = "# >>> UZD-WEB-STATION START >>>"
-MARKER_END   = "# <<< UZD-WEB-STATION END <<<"
-
-uzd_block = f"""    {MARKER_START}
-    handle /robots.txt {{
-        header Content-Type "text/plain; charset=utf-8"
-        respond `User-agent: *
-Disallow: /
-` 200
-    }}
-
-    handle /static/* {{
-        root * {app_dir}
-        header Cache-Control "public, max-age=3600"
-        header X-Content-Type-Options "nosniff"
-        file_server
-    }}
-
-    handle {{
-        request_body {{
-            max_size 6MB
-        }}
-        reverse_proxy 127.0.0.1:{port} {{
-            flush_interval -1
-            header_up X-Forwarded-Proto https
-            transport http {{
-                dial_timeout 15s
-                response_header_timeout 180s
-            }}
-        }}
-    }}
-    {MARKER_END}"""
-
-# Случай 1: скрипт запускается повторно — аккуратно обновляем блок между маркерами
-if MARKER_START in txt and MARKER_END in txt:
-    new_txt = re.sub(
-        r"[ \t]*" + re.escape(MARKER_START) + r".*?" + re.escape(MARKER_END),
-        lambda _: uzd_block,
-        txt,
-        count=1,
-        flags=re.DOTALL,
-    )
-    with open(conf_path, "w", encoding="utf-8") as f:
-        f.write(new_txt)
-    print("  -> Обновлён существующий блок UZD-WEB-STATION в Caddyfile")
-    sys.exit(0)
-
-# Случай 2: свежий Caddyfile — находим блок https://<domain>:<port> { ... }
 site_pat = re.compile(r"https://" + re.escape(domain) + r"(?::\d+)?\s*\{")
 m = site_pat.search(txt)
 if not m:
-    print(f"ОШИБКА: в {conf_path} не найден HTTPS-блок для домена {domain}!", file=sys.stderr)
+    print(f"Ошибка: домен {domain} не найден в {conf_path}", file=sys.stderr)
     sys.exit(2)
 
 b_start = m.start()
 depth = 0
 b_end = None
 for i in range(m.end() - 1, len(txt)):
-    ch = txt[i]
-    if ch == "{":
-        depth += 1
-    elif ch == "}":
+    if txt[i] == "{": depth += 1
+    elif txt[i] == "}":
         depth -= 1
         if depth == 0:
             b_end = i + 1
             break
 
-if b_end is None:
-    print(f"ОШИБКА: не найдена закрывающая скобка блока для домена {domain}!", file=sys.stderr)
-    sys.exit(2)
-
 block = txt[b_start:b_end]
+# Удаляем старые блоки SEARXNG и AI-CHAT внутри домена
+block = re.sub(r"\n?[ \t]*# SEARXNG START.*?# SEARXNG END", "", block, flags=re.DOTALL)
+block = re.sub(r"\n?[ \t]*# AI-CHAT START.*?# AI-CHAT END", "", block, flags=re.DOTALL)
 
-# Ищем дефолтный handle { root * /var/www/decoy ... }
-decoy_pat = re.compile(r"[ \t]*handle\s*\{[^}]*root\s+\*\s+/var/www/decoy[^}]*\}", re.DOTALL)
-if decoy_pat.search(block):
-    new_block = decoy_pat.sub(lambda _: uzd_block, block, count=1)
+if token:
+    auth_lines = f"""        @bad_searx_tok not header X-Search-Token {token}
+        respond @bad_searx_tok 403
+"""
 else:
-    # Фолбэк: последний fallback-блок `handle { ... }`
-    fallback_pat = re.compile(r"[ \t]*handle\s*\{[^}]*\}", re.DOTALL)
-    matches = list(fallback_pat.finditer(block))
-    if not matches:
-        print(f"ОШИБКА: внутри блока {domain} не найден 'handle {{ ... }}'!", file=sys.stderr)
-        sys.exit(3)
-    last_m = matches[-1]
-    new_block = block[:last_m.start()] + uzd_block + block[last_m.end():]
+    auth_lines = ""
 
-new_txt = txt[:b_start] + new_block + txt[b_end:]
+full_snippet = f"""    # SEARXNG START
+    handle_path {chat_path}/searxng* {{
+{auth_lines}        reverse_proxy 127.0.0.1:{searx_port}
+    }}
+    handle {chat_path}/api/exa {{
+        rewrite * /search
+        reverse_proxy https://api.exa.ai {{
+            header_up Host api.exa.ai
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    handle {chat_path}/api/serper {{
+        rewrite * /search
+        reverse_proxy https://google.serper.dev {{
+            header_up Host google.serper.dev
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    # SEARXNG END
+    # AI-CHAT START
+    redir {chat_path} {chat_path}/ 308
+    handle_path {chat_path}/* {{
+        root * {web_dir}
+        try_files {{path}} {{path}}/ /index.html
+        file_server
+    }}
+    # AI-CHAT END"""
+
+if "# >>> UZD-WEB-STATION START >>>" in block:
+    new_block = block.replace(
+        "    # >>> UZD-WEB-STATION START >>>",
+        full_snippet + "\n    # >>> UZD-WEB-STATION START >>>",
+        1,
+    )
+else:
+    fallback_matches = list(re.finditer(r"^[ \t]*handle\s*\{", block, re.MULTILINE))
+    if fallback_matches:
+        pos = fallback_matches[-1].start()
+        new_block = block[:pos] + full_snippet + "\n" + block[pos:]
+    else:
+        new_block = block[:-1] + "\n" + full_snippet + "\n}"
+
+txt = txt[:b_start] + new_block + txt[b_end:]
 with open(conf_path, "w", encoding="utf-8") as f:
-    f.write(new_txt)
-print(f"  -> Заглушка /var/www/decoy для {domain} заменена на UZD Clinic Suite (панель и подписки 3x-ui сохранены)")
+    f.write(txt)
 PYEOF
 
-if ! caddy validate --config "$CADDY_CONF"; then
-    echo -e "${RED}[ОШИБКА] Проверка caddy validate не прошла! Откатываем конфиг из бэкапа...${NC}"
+  deploy_files
+  if ! caddy validate --config "$CADDY_CONF"; then
+    echo "Ошибка в Caddyfile! Откатываю из бэкапа..."
     cp "$BACKUP_CONF" "$CADDY_CONF"
-    caddy validate --config "$CADDY_CONF" && systemctl restart caddy || true
     exit 1
+  fi
+  systemctl restart caddy
+  echo ""
+  echo "=================================================="
+  echo "  ГОТОВО! Всё настроено автоматически!"
+  echo "=================================================="
+  echo "Чат:           https://${TARGET_DOMAIN}${CHAT_PATH}/"
+  if [ -n "$SEARCH_TOKEN" ]; then
+    echo "URL SearXNG:   ./searxng"
+    echo "Токен SearXNG: ${SEARCH_TOKEN}"
+    echo "Прокси Exa:    ./api/exa (активен)"
+    echo "Прокси Serper: ./api/serper (активен)"
+  fi
+  echo "Бэкап Caddy:   ${BACKUP_CONF}"
+  echo "=================================================="
+
+elif [ "$MODE" = "2" ]; then
+  read -rp "Введи новый домен (например, agema2027.ru): " NEW_DOMAIN
+  NEW_DOMAIN="$(echo "$NEW_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|[[:space:]]||g')"
+  [ -z "$NEW_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
+
+  read -r DETECTED_PORT DETECTED_BIND <<< "$(python3 - "$CADDY_CONF" << 'PYEOF'
+import re, sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    txt = f.read()
+m = re.search(r"https://[^:\s{]+:(\d+)\s*\{", txt)
+port = m.group(1) if m else "443"
+bind = "127.0.0.1" if re.search(r"^\s*bind\s+127\.0\.0\.1\b", txt, re.MULTILINE) else "none"
+print(port, bind)
+PYEOF
+)"
+
+  echo "Найден HTTPS-порт Caddy: ${DETECTED_PORT} (bind: ${DETECTED_BIND})"
+  read -rp "Нажми Enter чтобы оставить порт ${DETECTED_PORT}, или введи свой: " CUSTOM_PORT
+  CADDY_PORT="${CUSTOM_PORT:-$DETECTED_PORT}"
+
+  if ! command -v certbot >/dev/null 2>&1; then
+    echo "Устанавливаю certbot..."
+    apt-get update -qq && apt-get install -y -qq certbot
+  fi
+
+  CERT_PATH="/etc/letsencrypt/live/$NEW_DOMAIN/fullchain.pem"
+  KEY_PATH="/etc/letsencrypt/live/$NEW_DOMAIN/privkey.pem"
+  if [ ! -f "$CERT_PATH" ]; then
+    echo "Выпускаю SSL-сертификат для $NEW_DOMAIN..."
+    ACME_ROOT="$(python3 - "$CADDY_CONF" << 'PYEOF'
+import re, sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    txt = f.read()
+m = re.search(r"acme-challenge[^{]*\{[^}]*root\s+\*\s+(\S+)", txt, re.DOTALL)
+print(m.group(1) if m else "/var/www/certbot")
+PYEOF
+)"
+    mkdir -p "$ACME_ROOT"
+    certbot certonly --webroot -w "$ACME_ROOT" -d "$NEW_DOMAIN" \
+      --non-interactive --agree-tos --register-unsafely-without-email
+  else
+    echo "SSL-сертификат для $NEW_DOMAIN уже существует, использую его."
+  fi
+
+  chgrp -R caddy /etc/letsencrypt/live /etc/letsencrypt/archive 2>/dev/null || true
+  chmod -R g+rX /etc/letsencrypt/live /etc/letsencrypt/archive 2>/dev/null || true
+
+  BIND_LINE=""
+  [ "$DETECTED_BIND" = "127.0.0.1" ] && BIND_LINE="    bind 127.0.0.1"
+
+  setup_searxng "https://${NEW_DOMAIN}/searxng/"
+
+  python3 - "$CADDY_CONF" "$NEW_DOMAIN" "$CADDY_PORT" "$BIND_LINE" "$CERT_PATH" "$KEY_PATH" "$WEB_DIR" "$SEARX_PORT" "$SEARCH_TOKEN" << 'PYEOF'
+import re, sys
+conf_path, domain, port, bind_line, cert, key, web_dir, searx_port, token = sys.argv[1:10]
+with open(conf_path, "r", encoding="utf-8") as f:
+    txt = f.read()
+
+start_m = f"# AI-CHAT START {domain}"
+end_m   = f"# AI-CHAT END {domain}"
+bind_block = f"{bind_line}\n" if bind_line.strip() else ""
+auth_lines = f"        @bad_searx_tok not header X-Search-Token {token}\n        respond @bad_searx_tok 403\n" if token else ""
+
+block = f"""{start_m}
+https://{domain}:{port} {{
+{bind_block}    tls {cert} {key} {{
+        protocols tls1.2 tls1.3
+    }}
+    # SEARXNG START
+    handle_path /searxng* {{
+{auth_lines}        reverse_proxy 127.0.0.1:{searx_port}
+    }}
+    handle /api/exa {{
+        rewrite * /search
+        reverse_proxy https://api.exa.ai {{
+            header_up Host api.exa.ai
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    handle /api/serper {{
+        rewrite * /search
+        reverse_proxy https://google.serper.dev {{
+            header_up Host google.serper.dev
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    # SEARXNG END
+    handle {{
+        root * {web_dir}
+        try_files {{path}} {{path}}/ /index.html
+        file_server
+    }}
+}}
+{end_m}"""
+
+if start_m in txt and end_m in txt:
+    txt = re.sub(re.escape(start_m) + r".*?" + re.escape(end_m), lambda _: block, txt, count=1, flags=re.DOTALL)
+else:
+    txt = txt.rstrip() + "\n\n" + block + "\n"
+
+with open(conf_path, "w", encoding="utf-8") as f:
+    f.write(txt)
+PYEOF
+
+  deploy_files
+  if ! caddy validate --config "$CADDY_CONF"; then
+    echo "Ошибка в Caddyfile! Откатываю из бэкапа..."
+    cp "$BACKUP_CONF" "$CADDY_CONF"
+    exit 1
+  fi
+  systemctl restart caddy
+  echo ""
+  echo "=================================================="
+  echo "  ГОТОВО! Всё настроено автоматически!"
+  echo "=================================================="
+  echo "Чат:           https://${NEW_DOMAIN}"
+  if [ -n "$SEARCH_TOKEN" ]; then
+    echo "URL SearXNG:   ./searxng"
+    echo "Токен SearXNG: ${SEARCH_TOKEN}"
+  fi
+  echo "Бэкап Caddy:   ${BACKUP_CONF}"
+  echo "=================================================="
+
+else
+  DOMAINS_LIST="$(python3 - "$CADDY_CONF" << 'PYEOF'
+import re, sys
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    txt = f.read()
+for d in dict.fromkeys(re.findall(r"https://([^:\s{]+)", txt)):
+    print(d)
+PYEOF
+)"
+  [ -z "$DOMAINS_LIST" ] && { echo "Ошибка: в $CADDY_CONF не найдено ни одного HTTPS-домена."; exit 1; }
+  echo "Доступные домены в Caddyfile:"
+  echo "$DOMAINS_LIST" | nl -w2 -s') '
+  read -rp "Введи имя домена из списка: " TARGET_DOMAIN
+  TARGET_DOMAIN="$(echo "$TARGET_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|[[:space:]]||g')"
+  [ -z "$TARGET_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
+
+  setup_searxng "https://${TARGET_DOMAIN}/searxng/"
+
+  python3 - "$CADDY_CONF" "$TARGET_DOMAIN" "$WEB_DIR" "$SEARX_PORT" "$SEARCH_TOKEN" << 'PYEOF'
+import re, sys
+conf_path, domain, web_dir, searx_port, token = sys.argv[1:6]
+with open(conf_path, "r", encoding="utf-8") as f:
+    txt = f.read()
+
+site_pat = re.compile(r"https://" + re.escape(domain) + r"(?::\d+)?\s*\{")
+m = site_pat.search(txt)
+if not m:
+    print(f"Ошибка: домен {domain} не найден в {conf_path}", file=sys.stderr)
+    sys.exit(2)
+
+b_start = m.start()
+depth = 0
+b_end = None
+for i in range(m.end() - 1, len(txt)):
+    if txt[i] == "{": depth += 1
+    elif txt[i] == "}":
+        depth -= 1
+        if depth == 0:
+            b_end = i + 1
+            break
+
+block = txt[b_start:b_end]
+block = re.sub(r"\n?[ \t]*# SEARXNG START.*?# SEARXNG END", "", block, flags=re.DOTALL)
+auth_lines = f"        @bad_searx_tok not header X-Search-Token {token}\n        respond @bad_searx_tok 403\n" if token else ""
+
+chat_snippet = f"""    # SEARXNG START
+    handle_path /searxng* {{
+{auth_lines}        reverse_proxy 127.0.0.1:{searx_port}
+    }}
+    handle /api/exa {{
+        rewrite * /search
+        reverse_proxy https://api.exa.ai {{
+            header_up Host api.exa.ai
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    handle /api/serper {{
+        rewrite * /search
+        reverse_proxy https://google.serper.dev {{
+            header_up Host google.serper.dev
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    # SEARXNG END
+    # AI-CHAT START
+    handle {{
+        root * {web_dir}
+        try_files {{path}} {{path}}/ /index.html
+        file_server
+    }}
+    # AI-CHAT END"""
+
+if "# AI-CHAT START" in block and "# AI-CHAT END" in block:
+    new_block = re.sub(r"[ \t]*# AI-CHAT START.*?# AI-CHAT END", lambda _: chat_snippet, block, count=1, flags=re.DOTALL)
+elif re.search(r"[ \t]*handle\s*\{[^}]*root\s+\*\s+/var/www/[^}]*\}", block, re.DOTALL):
+    new_block = re.sub(r"[ \t]*handle\s*\{[^}]*root\s+\*\s+/var/www/[^}]*\}", lambda _: chat_snippet, block, count=1, flags=re.DOTALL)
+elif re.search(r"[ \t]*root\s+\*\s+/var/www/\S+\s*\n\s*file_server", block):
+    new_block = re.sub(r"[ \t]*root\s+\*\s+/var/www/\S+\s*\n\s*file_server", lambda _: chat_snippet, block, count=1)
+else:
+    print(f"Ошибка: не удалось найти блок заглушки внутри {domain}", file=sys.stderr)
+    sys.exit(3)
+
+txt = txt[:b_start] + new_block + txt[b_end:]
+with open(conf_path, "w", encoding="utf-8") as f:
+    f.write(txt)
+PYEOF
+
+  deploy_files
+  if ! caddy validate --config "$CADDY_CONF"; then
+    echo "Ошибка в Caddyfile! Откатываю из бэкапа..."
+    cp "$BACKUP_CONF" "$CADDY_CONF"
+    exit 1
+  fi
+  systemctl restart caddy
+  echo ""
+  echo "=================================================="
+  echo "  ГОТОВО! Всё настроено автоматически!"
+  echo "=================================================="
+  echo "Чат:           https://${TARGET_DOMAIN}"
+  if [ -n "$SEARCH_TOKEN" ]; then
+    echo "URL SearXNG:   ./searxng"
+    echo "Токен SearXNG: ${SEARCH_TOKEN}"
+  fi
+  echo "Бэкап Caddy:   ${BACKUP_CONF}"
+  echo "=================================================="
 fi
-
-systemctl restart caddy
-
-# ============================================================
-#  8. ФИНАЛЬНАЯ ПРОВЕРКА ДОСТУПНОСТИ
-# ============================================================
-echo -e "${YELLOW}[6/6] Финальная проверка работы сайта и API...${NC}"
-sleep 1
-
-echo -n "  1) Локальный бэкенд (127.0.0.1:${BACKEND_PORT}/api/health): "
-curl -fsS --max-time 5 "http://127.0.0.1:${BACKEND_PORT}/api/health" && echo "" || echo -e "${RED}ОШИБКА${NC}"
-
-echo -n "  2) Снаружи через HTTPS (https://${DOMAIN}/api/health): "
-curl -fsSk --max-time 8 "https://${DOMAIN}/api/health" && echo "" || echo -e "${YELLOW}Нет ответа снаружи (проверьте DNS/443)${NC}"
-
-echo ""
-echo -e "${GREEN}======================================================================${NC}"
-echo -e "${GREEN}  ГОТОВО! Рабочая станция УЗД работает на основном домене:${NC}"
-echo -e "  ${CYAN}https://${DOMAIN}/${NC}"
-echo -e "${GREEN}======================================================================${NC}"
-echo ""
-echo -e "${YELLOW}Что сохранилось без изменений:${NC}"
-echo "  • VLESS XHTTP Reality + Hysteria2 (порт 443 TCP/UDP)"
-echo "  • Панель 3x-ui, ссылки подписок (обычные и JSON) и все субдомены"
-echo "  • SSL-сертификат Let's Encrypt и автопродление"
-echo ""
-echo -e "${YELLOW}Как обновлять станцию в будущем (1 команда):${NC}"
-echo "  sudo bash /opt/uzd_web/update_vps.sh /opt/имя_нового_архива.zip /opt/uzd_web"
-echo ""
-echo -e "${YELLOW}Важно:${NC} если позже снова прогоните VPN-скрипт (он перезаписывает Caddyfile),"
-echo "просто запустите этот скрипт ещё раз (можно даже без ZIP) — он за 3 секунды вернёт станцию на домен."
-echo "Бэкап старого конфига Caddy сохранён в: ${BACKUP_CONF}"
