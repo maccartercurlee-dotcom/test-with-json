@@ -60,26 +60,31 @@ if [ -n "$CUSTOM_ZIP" ]; then
   fi
   LATEST_ZIP="$CUSTOM_ZIP"
 else
-  echo "Проверяю последнюю версию AI-чата на GitHub Releases..."
+  echo "Проверяю самую свежую версию AI-чата на GitHub Releases..."
   GH_INFO="$(python3 - "$GITHUB_REPO" <<'PYEOF' 2>/dev/null || true
 import json, sys, urllib.request
 repo = sys.argv[1]
 headers = {"User-Agent": "aichat-deploy", "Accept": "application/vnd.github+json"}
-for ep in ("releases/latest", "releases"):
-    try:
-        req = urllib.request.Request(f"https://api.github.com/repos/{repo}/{ep}", headers=headers)
-        with urllib.request.urlopen(req, timeout=8) as r:
-            data = json.loads(r.read().decode("utf-8"))
-        releases = [data] if isinstance(data, dict) else data
-        for rel in releases:
-            for a in rel.get("assets", []):
-                name = a.get("name", "")
-                low = name.lower()
-                if low.endswith(".zip") and ("ai-chat" in low or "aichat" in low):
-                    print(f"{name}|{a.get('browser_download_url', '')}")
-                    sys.exit(0)
-    except Exception:
-        pass
+candidates = []
+try:
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=30", headers=headers)
+    with urllib.request.urlopen(req, timeout=8) as r:
+        releases = json.loads(r.read().decode("utf-8"))
+    for rel in releases:
+        if rel.get("draft"):
+            continue
+        for a in rel.get("assets", []):
+            name = a.get("name", "")
+            low = name.lower()
+            if low.endswith(".zip") and ("ai-chat" in low or "aichat" in low):
+                ts = a.get("updated_at") or a.get("created_at") or rel.get("published_at") or ""
+                candidates.append((ts, name, a.get("browser_download_url", "")))
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        _, name, url = candidates[0]
+        print(f"{name}|{url}")
+except Exception:
+    pass
 PYEOF
 )"
   if [ -n "$GH_INFO" ]; then
@@ -87,7 +92,7 @@ PYEOF
     GH_URL="${GH_INFO#*|}"
     TARGET_ZIP="/opt/${GH_NAME}"
     if [ -f "$TARGET_ZIP" ]; then
-      echo "  -> Последняя версия уже скачана: $TARGET_ZIP"
+      echo "  -> Самая свежая версия уже скачана: $TARGET_ZIP"
       LATEST_ZIP="$TARGET_ZIP"
     else
       echo "  -> Найдена новая версия на GitHub: $GH_NAME"
