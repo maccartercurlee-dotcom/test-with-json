@@ -1,3 +1,8 @@
+
+
+
+SH icon
+caddywork
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -58,14 +63,56 @@ DOMAIN=$(echo "$DOMAIN" | tr -cd 'a-zA-Z0-9.-' | sed 's/^\.*//;s/\.*$//')
 [ -z "$DOMAIN" ] && { echo -e "${RED}Домен не указан!${NC}"; exit 1; }
 
 # ============================================================
-#  2. ПОИСК ИЛИ ВЫБОР ZIP-АРХИВА СТАНЦИИ
+#  2. АВТОПОИСК ПОСЛЕДНЕЙ ВЕРСИИ НА GITHUB ИЛИ ВЫБОР ZIP
 # ============================================================
+GITHUB_REPO="maccartercurlee-dotcom/test-with-json"
 ZIP_PATH="${1:-}"
+
+if [ -z "$ZIP_PATH" ]; then
+    echo -e "${YELLOW}Проверяю последнюю версию станции на GitHub Releases...${NC}"
+    GH_INFO=$(python3 - "$GITHUB_REPO" <<'PYEOF' 2>/dev/null || true
+import json, sys, urllib.request
+repo = sys.argv[1]
+headers = {"User-Agent": "uzd-installer", "Accept": "application/vnd.github+json"}
+for ep in ("releases/latest", "releases"):
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{repo}/{ep}", headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        releases = [data] if isinstance(data, dict) else data
+        for rel in releases:
+            for a in rel.get("assets", []):
+                name = a.get("name", "")
+                low = name.lower()
+                if low.endswith(".zip") and "uzd" in low:
+                    print(f"{name}|{a.get('browser_download_url', '')}")
+                    sys.exit(0)
+    except Exception:
+        pass
+PYEOF
+)
+    if [ -n "$GH_INFO" ]; then
+        GH_NAME="${GH_INFO%%|*}"
+        GH_URL="${GH_INFO#*|}"
+        TARGET_ZIP="/opt/${GH_NAME}"
+        if [ -f "$TARGET_ZIP" ]; then
+            echo -e "${GREEN}  -> Последняя версия уже скачана: ${CYAN}${TARGET_ZIP}${NC}"
+            ZIP_PATH="$TARGET_ZIP"
+        else
+            echo -e "${YELLOW}  -> Найдена новая версия на GitHub: ${CYAN}${GH_NAME}${NC}"
+            mkdir -p /opt
+            if curl -fSL -o "$TARGET_ZIP" "$GH_URL"; then
+                ZIP_PATH="$TARGET_ZIP"
+                echo -e "${GREEN}  -> Скачано: ${ZIP_PATH}${NC}"
+            fi
+        fi
+    fi
+fi
 
 if [ -z "$ZIP_PATH" ]; then
     AUTO_ZIP=$(find /opt /root "$(pwd)" -maxdepth 2 -type f \( -iname "*UZD*Clinic*.zip" -o -iname "*uzd_clinic*.zip" \) -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)
     if [ -n "$AUTO_ZIP" ] && [ -f "$AUTO_ZIP" ]; then
-        echo -e "Найден свежий архив станции: ${CYAN}${AUTO_ZIP}${NC}"
+        echo -e "Найден локальный архив станции: ${CYAN}${AUTO_ZIP}${NC}"
         read -rp "Путь к ZIP-архиву [${AUTO_ZIP}]: " USER_ZIP
         ZIP_PATH="${USER_ZIP:-$AUTO_ZIP}"
     elif [ -f "${APP_DIR}/server.py" ]; then
@@ -73,18 +120,8 @@ if [ -z "$ZIP_PATH" ]; then
         read -rp "Введите путь к новому ZIP (или Enter — просто перепривязать Caddy к ${APP_DIR}): " USER_ZIP
         ZIP_PATH="${USER_ZIP:-}"
     else
-        DEFAULT_UZD_URL="https://github.com/maccartercurlee-dotcom/test-with-json/releases/download/v10/UZD_Clinic_Suite_2026-12-25_v10.6.1_WEB.zip"
-        DEFAULT_UZD_ZIP="/opt/UZD_Clinic_Suite_2026-12-25_v10.6.1_WEB.zip"
-        echo -e "${YELLOW}Локальный ZIP-архив не найден — скачиваю с GitHub Releases...${NC}"
-        mkdir -p /opt
-        if curl -fSL -o "$DEFAULT_UZD_ZIP" "$DEFAULT_UZD_URL"; then
-            ZIP_PATH="$DEFAULT_UZD_ZIP"
-            echo -e "${GREEN}  -> Архив скачан: ${ZIP_PATH}${NC}"
-        else
-            echo -e "${RED}Не удалось скачать архив с GitHub.${NC}"
-            read -rp "Укажите полный путь к ZIP-архиву вручную: " USER_ZIP
-            ZIP_PATH="$USER_ZIP"
-        fi
+        read -rp "Укажите полный путь к ZIP-архиву вручную: " USER_ZIP
+        ZIP_PATH="$USER_ZIP"
     fi
 fi
 
@@ -357,3 +394,4 @@ echo ""
 echo -e "${YELLOW}Важно:${NC} если позже снова прогоните VPN-скрипт (он перезаписывает Caddyfile),"
 echo "просто запустите этот скрипт ещё раз (можно даже без ZIP) — он за 3 секунды вернёт станцию на домен."
 echo "Бэкап старого конфига Caddy сохранён в: ${BACKUP_CONF}"
+Automating release fetching via public GitHub API endpoints
