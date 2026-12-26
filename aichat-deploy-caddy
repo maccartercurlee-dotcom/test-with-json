@@ -49,7 +49,10 @@ if [ ! -f "$CADDY_CONF" ]; then
   exit 1
 fi
 
-# 2. Ищем самый свежий архив *ai-chat*.zip
+# 2. Автопоиск самой свежей версии *ai-chat*.zip (GitHub Releases -> локальные папки)
+GITHUB_REPO="maccartercurlee-dotcom/test-with-json"
+LATEST_ZIP=""
+
 if [ -n "$CUSTOM_ZIP" ]; then
   if [ ! -f "$CUSTOM_ZIP" ]; then
     echo "Ошибка: файл не найден: $CUSTOM_ZIP"
@@ -57,7 +60,47 @@ if [ -n "$CUSTOM_ZIP" ]; then
   fi
   LATEST_ZIP="$CUSTOM_ZIP"
 else
-  LATEST_ZIP="$(python3 - << 'PYEOF'
+  echo "Проверяю последнюю версию AI-чата на GitHub Releases..."
+  GH_INFO="$(python3 - "$GITHUB_REPO" <<'PYEOF' 2>/dev/null || true
+import json, sys, urllib.request
+repo = sys.argv[1]
+headers = {"User-Agent": "aichat-deploy", "Accept": "application/vnd.github+json"}
+for ep in ("releases/latest", "releases"):
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{repo}/{ep}", headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        releases = [data] if isinstance(data, dict) else data
+        for rel in releases:
+            for a in rel.get("assets", []):
+                name = a.get("name", "")
+                low = name.lower()
+                if low.endswith(".zip") and ("ai-chat" in low or "aichat" in low):
+                    print(f"{name}|{a.get('browser_download_url', '')}")
+                    sys.exit(0)
+    except Exception:
+        pass
+PYEOF
+)"
+  if [ -n "$GH_INFO" ]; then
+    GH_NAME="${GH_INFO%%|*}"
+    GH_URL="${GH_INFO#*|}"
+    TARGET_ZIP="/opt/${GH_NAME}"
+    if [ -f "$TARGET_ZIP" ]; then
+      echo "  -> Последняя версия уже скачана: $TARGET_ZIP"
+      LATEST_ZIP="$TARGET_ZIP"
+    else
+      echo "  -> Найдена новая версия на GitHub: $GH_NAME"
+      mkdir -p /opt
+      if curl -fSL -o "$TARGET_ZIP" "$GH_URL"; then
+        LATEST_ZIP="$TARGET_ZIP"
+      fi
+    fi
+  fi
+
+  # Фолбэк на локальный поиск, если GitHub недоступен
+  if [ -z "$LATEST_ZIP" ]; then
+    LATEST_ZIP="$(python3 - << 'PYEOF'
 import os
 roots = [os.getcwd(), "/opt", "/root", "/tmp", "/home"]
 seen = set()
@@ -92,21 +135,13 @@ for root in roots:
 print(best_path)
 PYEOF
 )"
+  fi
 fi
 
-DEFAULT_ZIP_URL="https://github.com/maccartercurlee-dotcom/test-with-json/releases/download/v10/ai-chat-installer-v10.5.1-universal.zip"
-DEFAULT_ZIP_PATH="/opt/ai-chat-installer-v10.5.1-universal.zip"
-
 if [ -z "$LATEST_ZIP" ]; then
-  echo "Локальный архив *ai-chat*.zip не найден — скачиваю с GitHub Releases..."
-  mkdir -p /opt
-  if curl -fSL -o "$DEFAULT_ZIP_PATH" "$DEFAULT_ZIP_URL"; then
-    LATEST_ZIP="$DEFAULT_ZIP_PATH"
-  else
-    echo "Ошибка: не удалось скачать архив с GitHub ($DEFAULT_ZIP_URL)."
-    echo "Загрузи ZIP на сервер вручную и снова запусти: aichat-deploy"
-    exit 1
-  fi
+  echo "Архивы *ai-chat*.zip не найдены ни на GitHub, ни локально."
+  echo "Загрузи ZIP на сервер и снова запусти: aichat-deploy"
+  exit 1
 fi
 
 UPLOAD_TIME="$(stat -c '%z' "$LATEST_ZIP" 2>/dev/null | cut -d'.' -f1 || date)"
