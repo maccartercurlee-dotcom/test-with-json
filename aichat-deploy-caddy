@@ -9,17 +9,22 @@ fi
 
 WEB_DIR="/var/www/ai-chat"
 CADDY_CONF="/etc/caddy/Caddyfile"
+SEARX_DIR="/opt/searxng"
+SEARX_PORT="${SEARX_PORT:-8888}"
 RECONFIG=0
+SKIP_SEARCH=0
 CUSTOM_ZIP=""
 
 for arg in "$@"; do
   case "$arg" in
     --reconfig|-r) RECONFIG=1 ;;
+    --no-search) SKIP_SEARCH=1 ;;
     *.zip) CUSTOM_ZIP="$arg" ;;
     --help|-h)
       echo "Использование:"
-      echo "  aichat-deploy                  — установка (первый раз) или обновление"
-      echo "  aichat-deploy --reconfig       — сменить путь или домен"
+      echo "  aichat-deploy                  — автоустановка (Чат + SearXNG + Exa/Serper) или обновление"
+      echo "  aichat-deploy --reconfig       — сменить путь/домен или перенастроить Caddyfile"
+      echo "  aichat-deploy --no-search      — установить без Docker/SearXNG"
       echo "  aichat-deploy /путь/файл.zip   — установить/обновить из конкретного архива"
       exit 0
       ;;
@@ -131,13 +136,132 @@ deploy_files() {
   chmod 755 "$WEB_DIR"
 }
 
-# 4. Проверяем, установлен ли чат уже в Caddyfile
-if [ "$RECONFIG" -eq 0 ] && [ -f "$WEB_DIR/index.html" ] && grep -q "AI-CHAT START" "$CADDY_CONF"; then
-  echo "Режим: ОБНОВЛЕНИЕ (Caddy уже настроен — его не трогаю)"
+# Функция автонастройки Docker + SearXNG
+SEARCH_TOKEN=""
+setup_searxng() {
+  local base_url="$1"
+  if [ "$SKIP_SEARCH" -eq 1 ]; then
+    echo "Пропускаю установку SearXNG (--no-search)."
+    return 0
+  fi
+
+  echo ""
+  echo "[Поиск] Настраиваю безлимитный SearXNG (Docker)..."
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "  -> Устанавливаю Docker..."
+    apt-get update -qq && apt-get install -y -qq docker.io curl
+    systemctl enable --now docker >/dev/null 2>&1 || true
+  else
+    systemctl start docker >/dev/null 2>&1 || true
+  fi
+
+  if ! docker info >/dev/null 2>&1; then
+    echo "  -> Предупреждение: Docker не запустился на этом VPS. Пропускаю SearXNG."
+    return 0
+  fi
+
+  mkdir -p "$SEARX_DIR"
+  if [ -f "${SEARX_DIR}/token.txt" ] && [ -s "${SEARX_DIR}/token.txt" ]; then
+    SEARCH_TOKEN="$(tr -d '\r\n ' < "${SEARX_DIR}/token.txt")"
+  else
+    SEARCH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+    printf '%s\n' "$SEARCH_TOKEN" > "${SEARX_DIR}/token.txt"
+    chmod 600 "${SEARX_DIR}/token.txt"
+  fi
+
+  # Если контейнер searxng уже работает и отвечает — не пересоздаём зря
+  if docker ps --format '{{.Names}}' | grep -qx 'searxng'; then
+    EXISTING_PORT="$(docker port searxng 8080/tcp 2>/dev/null | head -n1 | awk -F: '{print $NF}' || true)"
+    if [ -n "$EXISTING_PORT" ]; then
+      SEARX_PORT="$EXISTING_PORT"
+      echo "  -> Контейнер searxng уже работает на 127.0.0.1:${SEARX_PORT}."
+      return 0
+    fi
+  fi
+
+  if docker ps -a --format '{{.Names}}' | grep -qx 'searxng'; then
+    docker rm -f searxng >/dev/null 2>&1 || true
+  fi
+
+  SEARX_PORT="$(python3 - "$SEARX_PORT" << 'PYEOF'
+import socket, sys
+start = int(sys.argv[1])
+for p in range(start, start + 30):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if s.connect_ex(("127.0.0.1", p)) != 0:
+            print(p)
+            sys.exit(0)
+print(start)
+PYEOF
+)"
+
+  SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+  cat << SEARXEOF > "${SEARX_DIR}/settings.yml"
+use_default_settings: true
+
+general:
+  instance_name: "AI Chat Search"
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  formats:
+    - html
+    - json
+
+server:
+  secret_key: "${SECRET_KEY}"
+  limiter: false
+  image_proxy: false
+  public_instance: false
+
+outgoing:
+  request_timeout: 6.0
+  max_request_timeout: 10.0
+  pool_connections: 100
+  pool_maxsize: 20
+SEARXEOF
+
+  chmod 777 "$SEARX_DIR"
+  chmod 644 "${SEARX_DIR}/settings.yml"
+
+  echo "  -> Запускаю контейнер searxng на 127.0.0.1:${SEARX_PORT}..."
+  docker pull -q searxng/searxng:latest >/dev/null 2>&1 || docker pull searxng/searxng:latest
+  docker run -d \
+    --name searxng \
+    --restart unless-stopped \
+    -p "127.0.0.1:${SEARX_PORT}:8080" \
+    -v "${SEARX_DIR}:/etc/searxng:rw" \
+    -e "SEARXNG_BASE_URL=${base_url}" \
+    searxng/searxng:latest >/dev/null
+
+  for _ in $(seq 1 25); do
+    if python3 - "$SEARX_PORT" << 'PYEOF' >/dev/null 2>&1
+import urllib.request, json, sys
+url = f"http://127.0.0.1:{sys.argv[1]}/search?q=linux&format=json"
+req = urllib.request.Request(url, headers={"User-Agent": "AI-Chat-Healthcheck"})
+with urllib.request.urlopen(req, timeout=3) as r:
+    assert "results" in json.loads(r.read().decode("utf-8"))
+PYEOF
+    then
+      echo "  -> SearXNG готов (JSON OK)!"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "  -> Контейнер SearXNG запущен (прогревается в фоне)."
+}
+
+# 4. Проверяем, установлен ли чат уже в Caddyfile (включая поиск)
+if [ "$RECONFIG" -eq 0 ] && [ -f "$WEB_DIR/index.html" ] && grep -q "AI-CHAT START" "$CADDY_CONF" && { [ "$SKIP_SEARCH" -eq 1 ] || grep -q "SEARXNG START" "$CADDY_CONF"; }; then
+  echo "Режим: ОБНОВЛЕНИЕ (Caddy и поиск уже настроены — конфиг не трогаю)"
   deploy_files
   echo ""
   echo "ГОТОВО! Интерфейс обновлён без изменения Caddy."
   echo "Бэкап прошлой версии: $WEB_DIR/index.html.bak"
+  if [ -f "${SEARX_DIR}/token.txt" ]; then
+    echo "Токен SearXNG: $(tr -d '\r\n ' < "${SEARX_DIR}/token.txt")"
+  fi
   echo "Обнови страницу в браузере (Ctrl+F5)."
   echo "(Если захочешь сменить путь/домен: aichat-deploy --reconfig)"
   exit 0
@@ -157,7 +281,6 @@ BACKUP_CONF="/root/caddy_backups/Caddyfile.backup-$(date +%F-%H-%M-%S)"
 cp "$CADDY_CONF" "$BACKUP_CONF"
 
 if [ "$MODE" = "1" ]; then
-  # Автоопределение основного домена из Caddyfile
   DETECTED_DOMAIN="$(python3 - "$CADDY_CONF" << 'PYEOF'
 import re, sys
 with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
@@ -177,17 +300,16 @@ PYEOF
   TARGET_DOMAIN="$(echo "$TARGET_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|[[:space:]]||g')"
   [ -z "$TARGET_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
 
-  read -rp "Введи путь для чата (например, chat или /ai) [chat]: " RAW_PATH
+  read -rp "Введи путь для чата (например, chat или ai) [chat]: " RAW_PATH
   RAW_PATH="${RAW_PATH:-chat}"
   CHAT_PATH="/$(echo "$RAW_PATH" | sed 's|^/*||; s|/*$||')"
-  if [ "$CHAT_PATH" = "/" ]; then
-    echo "Ошибка: путь не может быть пустым или '/'."
-    exit 1
-  fi
+  [ "$CHAT_PATH" = "/" ] && { echo "Ошибка: путь не может быть пустым или '/'."; exit 1; }
 
-  python3 - "$CADDY_CONF" "$TARGET_DOMAIN" "$CHAT_PATH" "$WEB_DIR" << 'PYEOF'
+  setup_searxng "https://${TARGET_DOMAIN}${CHAT_PATH}/searxng/"
+
+  python3 - "$CADDY_CONF" "$TARGET_DOMAIN" "$CHAT_PATH" "$WEB_DIR" "$SEARX_PORT" "$SEARCH_TOKEN" << 'PYEOF'
 import re, sys
-conf_path, domain, chat_path, web_dir = sys.argv[1:5]
+conf_path, domain, chat_path, web_dir, searx_port, token = sys.argv[1:7]
 with open(conf_path, "r", encoding="utf-8") as f:
     txt = f.read()
 
@@ -209,7 +331,39 @@ for i in range(m.end() - 1, len(txt)):
             break
 
 block = txt[b_start:b_end]
-chat_snippet = f"""    # AI-CHAT START
+# Удаляем старые блоки SEARXNG и AI-CHAT внутри домена
+block = re.sub(r"\n?[ \t]*# SEARXNG START.*?# SEARXNG END", "", block, flags=re.DOTALL)
+block = re.sub(r"\n?[ \t]*# AI-CHAT START.*?# AI-CHAT END", "", block, flags=re.DOTALL)
+
+if token:
+    auth_lines = f"""        @bad_searx_tok not header X-Search-Token {token}
+        respond @bad_searx_tok 403
+"""
+else:
+    auth_lines = ""
+
+full_snippet = f"""    # SEARXNG START
+    handle_path {chat_path}/searxng* {{
+{auth_lines}        reverse_proxy 127.0.0.1:{searx_port}
+    }}
+    handle {chat_path}/api/exa {{
+        rewrite * /search
+        reverse_proxy https://api.exa.ai {{
+            header_up Host api.exa.ai
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    handle {chat_path}/api/serper {{
+        rewrite * /search
+        reverse_proxy https://google.serper.dev {{
+            header_up Host google.serper.dev
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    # SEARXNG END
+    # AI-CHAT START
     redir {chat_path} {chat_path}/ 308
     handle_path {chat_path}/* {{
         root * {web_dir}
@@ -218,29 +372,19 @@ chat_snippet = f"""    # AI-CHAT START
     }}
     # AI-CHAT END"""
 
-if "# AI-CHAT START" in block and "# AI-CHAT END" in block:
-    new_block = re.sub(
-        r"[ \t]*# AI-CHAT START.*?# AI-CHAT END",
-        lambda _: chat_snippet,
-        block,
-        count=1,
-        flags=re.DOTALL,
-    )
-elif "# >>> UZD-WEB-STATION START >>>" in block:
+if "# >>> UZD-WEB-STATION START >>>" in block:
     new_block = block.replace(
         "    # >>> UZD-WEB-STATION START >>>",
-        chat_snippet + "\n    # >>> UZD-WEB-STATION START >>>",
+        full_snippet + "\n    # >>> UZD-WEB-STATION START >>>",
         1,
     )
 else:
-    # Вставляем перед последним fallback-блоком `handle {`
     fallback_matches = list(re.finditer(r"^[ \t]*handle\s*\{", block, re.MULTILINE))
     if fallback_matches:
         pos = fallback_matches[-1].start()
-        new_block = block[:pos] + chat_snippet + "\n" + block[pos:]
+        new_block = block[:pos] + full_snippet + "\n" + block[pos:]
     else:
-        # Вставляем перед закрывающей скобкой блока домена
-        new_block = block[:-1] + "\n" + chat_snippet + "\n}"
+        new_block = block[:-1] + "\n" + full_snippet + "\n}"
 
 txt = txt[:b_start] + new_block + txt[b_end:]
 with open(conf_path, "w", encoding="utf-8") as f:
@@ -256,9 +400,16 @@ PYEOF
   systemctl restart caddy
   echo ""
   echo "=================================================="
-  echo "ГОТОВО! Чат доступен по адресу: https://${TARGET_DOMAIN}${CHAT_PATH}/"
-  echo "Основной сайт и 3x-ui не затронуты."
-  echo "Бэкап Caddyfile: ${BACKUP_CONF}"
+  echo "  ГОТОВО! Всё настроено автоматически!"
+  echo "=================================================="
+  echo "Чат:           https://${TARGET_DOMAIN}${CHAT_PATH}/"
+  if [ -n "$SEARCH_TOKEN" ]; then
+    echo "URL SearXNG:   ./searxng"
+    echo "Токен SearXNG: ${SEARCH_TOKEN}"
+    echo "Прокси Exa:    ./api/exa (активен)"
+    echo "Прокси Serper: ./api/serper (активен)"
+  fi
+  echo "Бэкап Caddy:   ${BACKUP_CONF}"
   echo "=================================================="
 
 elif [ "$MODE" = "2" ]; then
@@ -311,24 +462,50 @@ PYEOF
   BIND_LINE=""
   [ "$DETECTED_BIND" = "127.0.0.1" ] && BIND_LINE="    bind 127.0.0.1"
 
-  python3 - "$CADDY_CONF" "$NEW_DOMAIN" "$CADDY_PORT" "$BIND_LINE" "$CERT_PATH" "$KEY_PATH" "$WEB_DIR" << 'PYEOF'
+  setup_searxng "https://${NEW_DOMAIN}/searxng/"
+
+  python3 - "$CADDY_CONF" "$NEW_DOMAIN" "$CADDY_PORT" "$BIND_LINE" "$CERT_PATH" "$KEY_PATH" "$WEB_DIR" "$SEARX_PORT" "$SEARCH_TOKEN" << 'PYEOF'
 import re, sys
-conf_path, domain, port, bind_line, cert, key, web_dir = sys.argv[1:8]
+conf_path, domain, port, bind_line, cert, key, web_dir, searx_port, token = sys.argv[1:10]
 with open(conf_path, "r", encoding="utf-8") as f:
     txt = f.read()
 
 start_m = f"# AI-CHAT START {domain}"
 end_m   = f"# AI-CHAT END {domain}"
 bind_block = f"{bind_line}\n" if bind_line.strip() else ""
+auth_lines = f"        @bad_searx_tok not header X-Search-Token {token}\n        respond @bad_searx_tok 403\n" if token else ""
 
 block = f"""{start_m}
 https://{domain}:{port} {{
 {bind_block}    tls {cert} {key} {{
         protocols tls1.2 tls1.3
     }}
-    root * {web_dir}
-    try_files {{path}} {{path}}/ /index.html
-    file_server
+    # SEARXNG START
+    handle_path /searxng* {{
+{auth_lines}        reverse_proxy 127.0.0.1:{searx_port}
+    }}
+    handle /api/exa {{
+        rewrite * /search
+        reverse_proxy https://api.exa.ai {{
+            header_up Host api.exa.ai
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    handle /api/serper {{
+        rewrite * /search
+        reverse_proxy https://google.serper.dev {{
+            header_up Host google.serper.dev
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    # SEARXNG END
+    handle {{
+        root * {web_dir}
+        try_files {{path}} {{path}}/ /index.html
+        file_server
+    }}
 }}
 {end_m}"""
 
@@ -350,8 +527,14 @@ PYEOF
   systemctl restart caddy
   echo ""
   echo "=================================================="
-  echo "ГОТОВО! Чат доступен по адресу: https://${NEW_DOMAIN}"
-  echo "Бэкап Caddyfile: ${BACKUP_CONF}"
+  echo "  ГОТОВО! Всё настроено автоматически!"
+  echo "=================================================="
+  echo "Чат:           https://${NEW_DOMAIN}"
+  if [ -n "$SEARCH_TOKEN" ]; then
+    echo "URL SearXNG:   ./searxng"
+    echo "Токен SearXNG: ${SEARCH_TOKEN}"
+  fi
+  echo "Бэкап Caddy:   ${BACKUP_CONF}"
   echo "=================================================="
 
 else
@@ -370,9 +553,11 @@ PYEOF
   TARGET_DOMAIN="$(echo "$TARGET_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|[[:space:]]||g')"
   [ -z "$TARGET_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
 
-  python3 - "$CADDY_CONF" "$TARGET_DOMAIN" "$WEB_DIR" << 'PYEOF'
+  setup_searxng "https://${TARGET_DOMAIN}/searxng/"
+
+  python3 - "$CADDY_CONF" "$TARGET_DOMAIN" "$WEB_DIR" "$SEARX_PORT" "$SEARCH_TOKEN" << 'PYEOF'
 import re, sys
-conf_path, domain, web_dir = sys.argv[1:4]
+conf_path, domain, web_dir, searx_port, token = sys.argv[1:6]
 with open(conf_path, "r", encoding="utf-8") as f:
     txt = f.read()
 
@@ -394,7 +579,31 @@ for i in range(m.end() - 1, len(txt)):
             break
 
 block = txt[b_start:b_end]
-chat_snippet = f"""    # AI-CHAT START
+block = re.sub(r"\n?[ \t]*# SEARXNG START.*?# SEARXNG END", "", block, flags=re.DOTALL)
+auth_lines = f"        @bad_searx_tok not header X-Search-Token {token}\n        respond @bad_searx_tok 403\n" if token else ""
+
+chat_snippet = f"""    # SEARXNG START
+    handle_path /searxng* {{
+{auth_lines}        reverse_proxy 127.0.0.1:{searx_port}
+    }}
+    handle /api/exa {{
+        rewrite * /search
+        reverse_proxy https://api.exa.ai {{
+            header_up Host api.exa.ai
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    handle /api/serper {{
+        rewrite * /search
+        reverse_proxy https://google.serper.dev {{
+            header_up Host google.serper.dev
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    # SEARXNG END
+    # AI-CHAT START
     handle {{
         root * {web_dir}
         try_files {{path}} {{path}}/ /index.html
@@ -426,7 +635,13 @@ PYEOF
   systemctl restart caddy
   echo ""
   echo "=================================================="
-  echo "ГОТОВО! Чат повешен на: https://${TARGET_DOMAIN}"
-  echo "Бэкап Caddyfile: ${BACKUP_CONF}"
+  echo "  ГОТОВО! Всё настроено автоматически!"
+  echo "=================================================="
+  echo "Чат:           https://${TARGET_DOMAIN}"
+  if [ -n "$SEARCH_TOKEN" ]; then
+    echo "URL SearXNG:   ./searxng"
+    echo "Токен SearXNG: ${SEARCH_TOKEN}"
+  fi
+  echo "Бэкап Caddy:   ${BACKUP_CONF}"
   echo "=================================================="
 fi
