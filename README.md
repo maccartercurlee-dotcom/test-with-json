@@ -1,4 +1,4 @@
-# 🩺 Рабочая станция врача УЗД (v10.6.1) + VPN (3x-ui) + AI-Чат на Caddy
+# 🩺 Рабочая станция врача УЗД (v10.6.x) + VPN (3x-ui) + AI-Чат на Caddy
 
 Комплексный стек для развёртывания на одном Linux VPS под управлением **Caddy**:
 1. **VPN-связка (`caddy`)** — 3x-ui + VLESS XHTTP Reality + Hysteria2 + Certbot (автопродление SSL) + команда `panel`.
