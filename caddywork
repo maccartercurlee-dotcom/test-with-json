@@ -73,8 +73,18 @@ if [ -z "$ZIP_PATH" ]; then
         read -rp "Введите путь к новому ZIP (или Enter — просто перепривязать Caddy к ${APP_DIR}): " USER_ZIP
         ZIP_PATH="${USER_ZIP:-}"
     else
-        read -rp "Укажите полный путь к ZIP-архиву (например, /opt/UZD_Clinic_Suite_2026-12-14_07-36.zip): " USER_ZIP
-        ZIP_PATH="$USER_ZIP"
+        DEFAULT_UZD_URL="https://github.com/maccartercurlee-dotcom/test-with-json/releases/download/v10/UZD_Clinic_Suite_2026-12-25_v10.6.1_WEB.zip"
+        DEFAULT_UZD_ZIP="/opt/UZD_Clinic_Suite_2026-12-25_v10.6.1_WEB.zip"
+        echo -e "${YELLOW}Локальный ZIP-архив не найден — скачиваю с GitHub Releases...${NC}"
+        mkdir -p /opt
+        if curl -fSL -o "$DEFAULT_UZD_ZIP" "$DEFAULT_UZD_URL"; then
+            ZIP_PATH="$DEFAULT_UZD_ZIP"
+            echo -e "${GREEN}  -> Архив скачан: ${ZIP_PATH}${NC}"
+        else
+            echo -e "${RED}Не удалось скачать архив с GitHub.${NC}"
+            read -rp "Укажите полный путь к ZIP-архиву вручную: " USER_ZIP
+            ZIP_PATH="$USER_ZIP"
+        fi
     fi
 fi
 
