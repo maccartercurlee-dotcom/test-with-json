@@ -33,14 +33,14 @@ if [ ! -f "$CADDY_CONF" ]; then
     exit 1
 fi
 
-# Автоопределение основного домена из Caddyfile
+# Автоопределение основного домена из Caddyfile (только заголовки site-блоков)
 DETECTED_DOMAIN=$(python3 - "$CADDY_CONF" <<'PYEOF'
 import re, sys
 with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
     txt = f.read()
-m = re.search(r"#\s*HTTPS:\s*ОСНОВНОЙ ДОМЕН.*?https://([^:\s{]+)", txt, re.DOTALL)
+m = re.search(r"#\s*HTTPS:\s*ОСНОВНОЙ ДОМЕН.*?^[ \t]*https://([^:\s{/]+)(?::\d+)?[ \t]*\{", txt, re.DOTALL | re.MULTILINE)
 if not m:
-    m = re.search(r"https://([^:\s{]+)", txt)
+    m = re.search(r"^[ \t]*https://([^:\s{/]+)(?::\d+)?[ \t]*\{", txt, re.MULTILINE)
 if m:
     print(m.group(1).strip())
 PYEOF
@@ -161,9 +161,16 @@ apt-get install -y -qq unzip python3 python3-venv python3-pip fonts-dejavu-core 
 echo -e "${YELLOW}[2/6] Подготовка файлов станции в ${APP_DIR}...${NC}"
 mkdir -p "$APP_DIR"
 
+TMP_DIR=""
+TMP_CADDY=""
+cleanup() {
+    [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR" || true
+    [ -n "$TMP_CADDY" ] && rm -f "$TMP_CADDY" || true
+}
+trap cleanup EXIT
+
 if [ -n "$ZIP_PATH" ]; then
     TMP_DIR="$(mktemp -d /tmp/uzd_install_XXXXXX)"
-    trap 'rm -rf "${TMP_DIR}"' EXIT
     unzip -q "$ZIP_PATH" -d "$TMP_DIR"
 
     SERVER_PY="$(find "$TMP_DIR" -maxdepth 3 -name 'server.py' -print -quit)"
@@ -177,7 +184,7 @@ if [ -n "$ZIP_PATH" ]; then
 fi
 
 chmod 755 "${APP_DIR}"
-chmod -R a+rX "${APP_DIR}/static"
+[ -d "${APP_DIR}/static" ] && chmod -R a+rX "${APP_DIR}/static"
 chmod +x "${APP_DIR}/install_vps.sh" "${APP_DIR}/update_vps.sh" 2>/dev/null || true
 
 # ============================================================
@@ -248,14 +255,16 @@ echo -e "${GREEN}  -> Бэкенд отвечает: $(curl -fsS "http://127.0.0
 
 # ============================================================
 #  7. АККУРАТНАЯ ПОДМЕНА ЗАГЛУШКИ В /etc/caddy/Caddyfile
-#     (3x-ui панель, подписки, Reality, Hysteria2 и субдомены НЕ ТРОГАЕМ!)
+#     (3x-ui панель, подписки, Reality, Hysteria2, AI-Chat и субдомены НЕ ТРОГАЕМ!)
 # ============================================================
 echo -e "${YELLOW}[5/6] Подключение станции к основному домену ${DOMAIN} в Caddy...${NC}"
 mkdir -p /root/caddy_backups
 BACKUP_CONF="/root/caddy_backups/Caddyfile.backup-$(date +%F-%H-%M-%S)"
 cp "$CADDY_CONF" "$BACKUP_CONF"
+TMP_CADDY="$(mktemp)"
+cp "$CADDY_CONF" "$TMP_CADDY"
 
-python3 - "$CADDY_CONF" "$DOMAIN" "$APP_DIR" "$BACKEND_PORT" <<'PYEOF'
+python3 - "$TMP_CADDY" "$DOMAIN" "$APP_DIR" "$BACKEND_PORT" <<'PYEOF'
 import re, sys
 
 conf_path, domain, app_dir, port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
@@ -296,74 +305,155 @@ Disallow: /
     }}
     {MARKER_END}"""
 
-# Случай 1: скрипт запускается повторно — аккуратно обновляем блок между маркерами
-if MARKER_START in txt and MARKER_END in txt:
-    new_txt = re.sub(
-        r"[ \t]*" + re.escape(MARKER_START) + r".*?" + re.escape(MARKER_END),
-        lambda _: uzd_block,
-        txt,
-        count=1,
-        flags=re.DOTALL,
-    )
-    with open(conf_path, "w", encoding="utf-8") as f:
-        f.write(new_txt)
-    print("  -> Обновлён существующий блок UZD-WEB-STATION в Caddyfile")
-    sys.exit(0)
+def find_site_block(content, dom):
+    site_pat = re.compile(r"^[ \t]*https://" + re.escape(dom) + r"(?::\d+)?[ \t]*\{", re.MULTILINE)
+    m = site_pat.search(content)
+    if not m:
+        return None
+    b_start = m.start()
+    depth = 0
+    i = m.end() - 1
+    in_comment = False
+    while i < len(content):
+        ch = content[i]
+        if ch == "\n":
+            in_comment = False
+        elif not in_comment and ch == "#" and (i == 0 or content[i - 1] in " \t\n"):
+            in_comment = True
+        elif not in_comment:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return b_start, i + 1
+        i += 1
+    return None
 
-# Случай 2: свежий Caddyfile — находим блок https://<domain>:<port> { ... }
-site_pat = re.compile(r"https://" + re.escape(domain) + r"(?::\d+)?\s*\{")
-m = site_pat.search(txt)
-if not m:
+def find_top_level_catchall_handles(block):
+    """Возвращает [(start, end)] всех top-level catch-all `handle { ... }` с корректным учётом вложенных скобок."""
+    res = []
+    first_brace = block.find("{")
+    if first_brace == -1:
+        return res
+    depth = 1
+    i = first_brace + 1
+    n = len(block)
+    in_comment = False
+    while i < n:
+        if depth == 1 and not in_comment and (i == 0 or block[i - 1] == "\n"):
+            m = re.match(r"[ \t]*handle[ \t]*\{", block[i:])
+            if m:
+                h_start = i
+                h_depth = 1
+                j = i + m.end()
+                jc = False
+                while j < n and h_depth > 0:
+                    c = block[j]
+                    if c == "\n":
+                        jc = False
+                    elif not jc and c == "#" and (j == 0 or block[j - 1] in " \t\n"):
+                        jc = True
+                    elif not jc:
+                        if c == "{":
+                            h_depth += 1
+                        elif c == "}":
+                            h_depth -= 1
+                    j += 1
+                if h_depth == 0:
+                    res.append((h_start, j))
+                    i = j
+                    continue
+        ch = block[i]
+        if ch == "\n":
+            in_comment = False
+        elif not in_comment and ch == "#" and (i == 0 or block[i - 1] in " \t\n"):
+            in_comment = True
+        elif not in_comment:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+        i += 1
+    return res
+
+def protected_ranges(block):
+    ranges = []
+    for sm, em in (("# AI-CHAT START", "# AI-CHAT END"), ("# SEARXNG START", "# SEARXNG END")):
+        for m in re.finditer(r"^[ \t]*" + re.escape(sm) + r"[ \t]*$.*?^[ \t]*" + re.escape(em) + r"[ \t]*$", block, re.DOTALL | re.MULTILINE):
+            ranges.append((m.start(), m.end()))
+    return ranges
+
+span = find_site_block(txt, domain)
+if span is None:
     print(f"ОШИБКА: в {conf_path} не найден HTTPS-блок для домена {domain}!", file=sys.stderr)
     sys.exit(2)
 
-b_start = m.start()
-depth = 0
-b_end = None
-for i in range(m.end() - 1, len(txt)):
-    ch = txt[i]
-    if ch == "{":
-        depth += 1
-    elif ch == "}":
-        depth -= 1
-        if depth == 0:
-            b_end = i + 1
-            break
-
-if b_end is None:
-    print(f"ОШИБКА: не найдена закрывающая скобка блока для домена {domain}!", file=sys.stderr)
-    sys.exit(2)
-
+b_start, b_end = span
 block = txt[b_start:b_end]
 
-# Ищем дефолтный handle { root * /var/www/decoy ... }
-decoy_pat = re.compile(r"[ \t]*handle\s*\{[^}]*root\s+\*\s+/var/www/decoy[^}]*\}", re.DOTALL)
-if decoy_pat.search(block):
-    new_block = decoy_pat.sub(lambda _: uzd_block, block, count=1)
+# Случай 1: скрипт запускается повторно — обновляем блок между маркерами внутри домена
+uzd_pat = re.compile(r"^[ \t]*" + re.escape(MARKER_START) + r"[ \t]*$.*?^[ \t]*" + re.escape(MARKER_END) + r"[ \t]*$", re.DOTALL | re.MULTILINE)
+if uzd_pat.search(block):
+    new_block = uzd_pat.sub(lambda _: uzd_block, block, count=1)
+    msg = "  -> Обновлён существующий блок UZD-WEB-STATION в Caddyfile"
 else:
-    # Фолбэк: последний fallback-блок `handle { ... }`
-    fallback_pat = re.compile(r"[ \t]*handle\s*\{[^}]*\}", re.DOTALL)
-    matches = list(fallback_pat.finditer(block))
-    if not matches:
+    # Случай 2: свежий Caddyfile — ищем catch-all `handle { ... }` вне блоков AI-CHAT/SEARXNG
+    prot = protected_ranges(block)
+    all_handles = find_top_level_catchall_handles(block)
+    free_handles = [
+        (s, e) for (s, e) in all_handles
+        if not any(ps <= s < pe for ps, pe in prot)
+    ]
+    prot_handles = [
+        (s, e) for (s, e) in all_handles
+        if any(ps <= s < pe for ps, pe in prot)
+    ]
+
+    decoy_handles = [(s, e) for (s, e) in free_handles if "/var/www/decoy" in block[s:e]]
+    if decoy_handles:
+        s, e = decoy_handles[-1]
+        new_block = block[:s] + uzd_block + block[e:]
+        msg = f"  -> Заглушка /var/www/decoy для {domain} заменена на UZD Clinic Suite (панель, подписки 3x-ui и AI-Chat сохранены)"
+    elif free_handles:
+        s, e = free_handles[-1]
+        new_block = block[:s] + uzd_block + block[e:]
+        msg = f"  -> Fallback-блок handle {{}} для {domain} заменён на UZD Clinic Suite"
+    elif prot_handles:
+        print(
+            f"ОШИБКА: корень {domain} сейчас занят блоком AI-CHAT (Mode 3).\n"
+            f"Переведите AI-чат на подпуть (например, /chat): aichat-deploy --reconfig (вариант 1), "
+            f"и затем запустите этот скрипт снова.",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+    else:
         print(f"ОШИБКА: внутри блока {domain} не найден 'handle {{ ... }}'!", file=sys.stderr)
         sys.exit(3)
-    last_m = matches[-1]
-    new_block = block[:last_m.start()] + uzd_block + block[last_m.end():]
+
+if MARKER_START not in new_block or MARKER_END not in new_block:
+    print("ОШИБКА: маркер UZD-WEB-STATION не найден после замены!", file=sys.stderr)
+    sys.exit(4)
 
 new_txt = txt[:b_start] + new_block + txt[b_end:]
 with open(conf_path, "w", encoding="utf-8") as f:
     f.write(new_txt)
-print(f"  -> Заглушка /var/www/decoy для {domain} заменена на UZD Clinic Suite (панель и подписки 3x-ui сохранены)")
+print(msg)
 PYEOF
 
-if ! caddy validate --config "$CADDY_CONF"; then
-    echo -e "${RED}[ОШИБКА] Проверка caddy validate не прошла! Откатываем конфиг из бэкапа...${NC}"
-    cp "$BACKUP_CONF" "$CADDY_CONF"
-    caddy validate --config "$CADDY_CONF" && systemctl restart caddy || true
+if ! caddy validate --config "$TMP_CADDY" --adapter caddyfile; then
+    echo -e "${RED}[ОШИБКА] Проверка caddy validate не прошла! Исходный Caddyfile не изменён (бэкап: ${BACKUP_CONF}).${NC}"
     exit 1
 fi
 
-systemctl restart caddy
+cp "$TMP_CADDY" "$CADDY_CONF"
+chmod 644 "$CADDY_CONF"
+if ! systemctl restart caddy; then
+    echo -e "${RED}[ОШИБКА] Не удалось перезапустить Caddy! Откатываем конфиг из бэкапа...${NC}"
+    cp "$BACKUP_CONF" "$CADDY_CONF"
+    systemctl restart caddy || true
+    exit 1
+fi
 
 # ============================================================
 #  8. ФИНАЛЬНАЯ ПРОВЕРКА ДОСТУПНОСТИ
