@@ -745,30 +745,95 @@ HTML
 write_decoy "/var/www/decoy" "AI Assistant" "Private instance · authorized access only"
 for s in $SUBDOMAINS; do write_decoy "/var/www/$s" "AI Workspace" "Access to ${s}.${DOMAIN}"; done
 
-# Если KEEP_CADDY=1 — аккуратно переносим существующие блоки SEARXNG / AI-CHAT / UZD-WEB-STATION
+# Если KEEP_CADDY=1 — аккуратно переносим существующие блоки ТОЛЬКО из нужного домена,
+# а Mode 2 блоки (# AI-CHAT START <domain>) выносим наружу в конец Caddyfile!
 PRESERVED_EXTRA=""
 PRESERVED_UZD=""
+PRESERVED_MODE2=""
+EXTRA_HAS_ROOT_HANDLE="0"
 if [ "$KEEP_CADDY" -eq 1 ] && [ -n "$OLD_CADDY_BACKUP" ] && [ -f "$OLD_CADDY_BACKUP" ]; then
-  read -r PRESERVED_EXTRA_B64 PRESERVED_UZD_B64 < <(python3 - "$OLD_CADDY_BACKUP" <<'PYPRES'
+  read -r PRESERVED_EXTRA_B64 PRESERVED_UZD_B64 PRESERVED_MODE2_B64 EXTRA_HAS_ROOT_HANDLE < <(python3 - "$OLD_CADDY_BACKUP" "$DOMAIN" "$ALL_DOMAINS" <<'PYPRES'
 import base64, re, sys
+
 txt = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
-def grab(start_m, end_m):
-    m = re.search(rf"(^[ \t]*{re.escape(start_m)}.*?^[ \t]*{re.escape(end_m)})", txt, flags=re.S | re.M)
+main_domain = sys.argv[2]
+excluded_domains = set(sys.argv[3].split())
+
+def find_site_block(content, dom):
+    site_pat = re.compile(r"^[ \t]*https://" + re.escape(dom) + r"(?::\d+)?[ \t]*\{", re.MULTILINE)
+    m = site_pat.search(content)
+    if not m:
+        return None
+    b_start = m.start()
+    depth = 0
+    i = m.end() - 1
+    in_comment = False
+    while i < len(content):
+        ch = content[i]
+        if ch == "\n":
+            in_comment = False
+        elif not in_comment and ch == "#" and (i == 0 or content[i - 1] in " \t\n"):
+            in_comment = True
+        elif not in_comment:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return content[b_start:i + 1]
+        i += 1
+    return None
+
+def grab_exact_markers(src, start_m, end_m):
+    m = re.search(
+        rf"(^[ \t]*{re.escape(start_m)}[ \t]*$.*?^[ \t]*{re.escape(end_m)}[ \t]*$)",
+        src,
+        flags=re.S | re.M,
+    )
     return m.group(1) if m else ""
-extras = "\n".join(x for x in (grab("# SEARXNG START", "# SEARXNG END"), grab("# AI-CHAT START", "# AI-CHAT END")) if x)
-uzd = grab("# >>> UZD-WEB-STATION START >>>", "# <<< UZD-WEB-STATION END <<<")
-print(
-    base64.b64encode(extras.encode()).decode() if extras else "-",
-    base64.b64encode(uzd.encode()).decode() if uzd else "-",
-)
+
+main_block = find_site_block(txt, main_domain) or ""
+searx = grab_exact_markers(main_block, "# SEARXNG START", "# SEARXNG END") if main_block else ""
+aichat = grab_exact_markers(main_block, "# AI-CHAT START", "# AI-CHAT END") if main_block else ""
+uzd = grab_exact_markers(main_block, "# >>> UZD-WEB-STATION START >>>", "# <<< UZD-WEB-STATION END <<<") if main_block else ""
+
+# Проверка: не содержит ли сохранённый AI-CHAT catch-all `handle {` (Mode 3)
+has_root_handle = "1" if re.search(r"^[ \t]*handle[ \t]*\{", aichat, re.M) else "0"
+
+# Если одновременно есть и UZD, и Mode 3 root AI-CHAT — отдаём приоритет UZD и не дублируем catch-all
+if uzd and has_root_handle == "1":
+    print("WARN: в старом Caddyfile найдены и UZD, и AI-CHAT в корне — оставляю UZD, AI-CHAT переведите на подпуть (aichat-deploy --reconfig).", file=sys.stderr)
+    aichat = ""
+    has_root_handle = "0"
+
+extras = "\n".join(x for x in (searx, aichat) if x)
+
+# Внешние Mode 2 блоки (# AI-CHAT START <otherdomain> ... # AI-CHAT END <otherdomain>)
+mode2_blocks = []
+for m in re.finditer(
+    r"(^[ \t]*# AI-CHAT START[ \t]+(\S+)[ \t]*$.*?^[ \t]*# AI-CHAT END[ \t]+\2[ \t]*$)",
+    txt,
+    flags=re.S | re.M,
+):
+    m_dom = m.group(2)
+    if m_dom not in excluded_domains:
+        mode2_blocks.append(m.group(1))
+mode2 = "\n\n".join(mode2_blocks)
+
+enc = lambda s: base64.b64encode(s.encode("utf-8")).decode("ascii") if s else "-"
+print(enc(extras), enc(uzd), enc(mode2), has_root_handle)
 PYPRES
   )
   [ "$PRESERVED_EXTRA_B64" != "-" ] && PRESERVED_EXTRA="$(printf '%s' "$PRESERVED_EXTRA_B64" | base64 -d)"
   [ "$PRESERVED_UZD_B64" != "-" ] && PRESERVED_UZD="$(printf '%s' "$PRESERVED_UZD_B64" | base64 -d)"
+  [ "$PRESERVED_MODE2_B64" != "-" ] && PRESERVED_MODE2="$(printf '%s' "$PRESERVED_MODE2_B64" | base64 -d)"
 fi
 
 CONF="/etc/caddy/Caddyfile"
-cat > "$CONF" <<CADDYCFG
+TMP_CONF="$(mktemp)"
+trap 'rm -f "$TMP_CONF"' EXIT
+
+cat > "$TMP_CONF" <<CADDYCFG
 {
     auto_https off
     admin off
@@ -801,7 +866,7 @@ https://${DOMAIN}:443 {
 CADDYCFG
 
 if [ "$USE_VLESS" -eq 1 ]; then
-cat >> "$CONF" <<CADDYCFG
+cat >> "$TMP_CONF" <<CADDYCFG
 
     # VLESS + XHTTP (stream-one, локальный Xray без TLS по h2c)
     handle ${XHTTP_PATH}* {
@@ -816,7 +881,7 @@ CADDYCFG
 fi
 
 if [ -n "$WEB_PATH" ] && [ "$WEB_PATH" != "/" ]; then
-cat >> "$CONF" <<CADDYCFG
+cat >> "$TMP_CONF" <<CADDYCFG
 
     # Панель 3x-ui
     handle ${WEB_PATH}* {
@@ -826,7 +891,7 @@ CADDYCFG
 fi
 
 if [ -n "$SUB_PATH" ] && [ "$SUB_PATH" != "/" ]; then
-cat >> "$CONF" <<CADDYCFG
+cat >> "$TMP_CONF" <<CADDYCFG
 
     # Подписки 3x-ui (обычные)
     handle ${SUB_PATH}* {
@@ -836,7 +901,7 @@ CADDYCFG
 fi
 
 if [ -n "$SUB_JSON_PATH" ] && [ "$SUB_JSON_PATH" != "/" ]; then
-cat >> "$CONF" <<CADDYCFG
+cat >> "$TMP_CONF" <<CADDYCFG
 
     # Подписки 3x-ui (JSON)
     handle ${SUB_JSON_PATH}* {
@@ -846,13 +911,13 @@ CADDYCFG
 fi
 
 if [ -n "$PRESERVED_EXTRA" ]; then
-  printf '\n%s\n' "$PRESERVED_EXTRA" >> "$CONF"
+  printf '\n%s\n' "$PRESERVED_EXTRA" >> "$TMP_CONF"
 fi
 
 if [ -n "$PRESERVED_UZD" ]; then
-  printf '\n%s\n' "$PRESERVED_UZD" >> "$CONF"
-else
-cat >> "$CONF" <<CADDYCFG
+  printf '\n%s\n' "$PRESERVED_UZD" >> "$TMP_CONF"
+elif [ "$EXTRA_HAS_ROOT_HANDLE" != "1" ]; then
+cat >> "$TMP_CONF" <<CADDYCFG
 
     # Дефолтный корень (заменяется при установке caddywork.sh / УЗД-станции)
     handle {
@@ -862,10 +927,10 @@ cat >> "$CONF" <<CADDYCFG
 CADDYCFG
 fi
 
-echo "}" >> "$CONF"
+echo "}" >> "$TMP_CONF"
 
 for s in $SUBDOMAINS; do
-cat >> "$CONF" <<CADDYCFG
+cat >> "$TMP_CONF" <<CADDYCFG
 
 # HTTPS: СУБДОМЕН ${s}.${DOMAIN}
 https://${s}.${DOMAIN}:443 {
@@ -877,6 +942,10 @@ https://${s}.${DOMAIN}:443 {
 }
 CADDYCFG
 done
+
+if [ -n "$PRESERVED_MODE2" ]; then
+  printf '\n%s\n' "$PRESERVED_MODE2" >> "$TMP_CONF"
+fi
 
 # --- UFW Настройка ---
 if command -v ufw >/dev/null 2>&1; then
@@ -898,7 +967,7 @@ echo -e "${YELLOW}[6/6] Установка команды panel и запуск 
 
 cat > /usr/local/bin/panel <<'PANELCMD'
 #!/usr/bin/env python3
-import json, os, re, sqlite3, subprocess
+import json, os, re, shutil, sqlite3, subprocess
 
 DB = "/etc/x-ui/x-ui.db"
 CADDY = "/etc/caddy/Caddyfile"
@@ -945,7 +1014,7 @@ caddy_txt = ""
 if os.path.isfile(CADDY):
     caddy_txt = open(CADDY, encoding="utf-8", errors="ignore").read()
     if not domain:
-        m = re.search(r"https://([a-zA-Z0-9.-]+)(?::443)?\s*\{", caddy_txt)
+        m = re.search(r"^[ \t]*https://([a-zA-Z0-9.-]+)(?::\d+)?[ \t]*\{", caddy_txt, re.M)
         if m:
             domain = m.group(1)
 
@@ -955,16 +1024,47 @@ if m_tok:
     searx_tok = m_tok.group(1)
 
 has_uzd = "UZD-WEB-STATION START" in caddy_txt
-has_chat = "AI-CHAT START" in caddy_txt
+has_searx = bool(re.search(r"^[ \t]*# SEARXNG START[ \t]*$", caddy_txt, re.M))
+
+chat_url = ""
+m_chat_blk = re.search(r"^[ \t]*# AI-CHAT START[ \t]*$(.*?)^[ \t]*# AI-CHAT END[ \t]*$", caddy_txt, re.S | re.M)
+if m_chat_blk and domain:
+    cb = m_chat_blk.group(1)
+    m_sub = re.search(r"handle_path\s+(/[^*\s]+)/\*", cb)
+    if m_sub:
+        chat_url = f"https://{domain}{m_sub.group(1)}/"
+    elif re.search(r"^[ \t]*handle[ \t]*\{", cb, re.M):
+        chat_url = f"https://{domain}/"
+else:
+    m_mode2 = re.search(r"^[ \t]*# AI-CHAT START[ \t]+(\S+)[ \t]*$", caddy_txt, re.M)
+    if m_mode2:
+        chat_url = f"https://{m_mode2.group(1)}/"
+
+searx_url = ""
+m_sx = re.search(r"^[ \t]*# SEARXNG START[ \t]*$(.*?)^[ \t]*# SEARXNG END[ \t]*$", caddy_txt, re.S | re.M)
+if m_sx and domain:
+    m_sp = re.search(r"handle_path\s+(/[^*\s]*searxng)\*", m_sx.group(1))
+    if m_sp:
+        searx_url = f"https://{domain}{m_sp.group(1)}"
 
 def svc_state(name):
     r = subprocess.run(["systemctl", "is-active", name], capture_output=True, text=True)
     return (r.stdout or "").strip() or "inactive"
 
+def docker_state(container):
+    if not shutil.which("docker"):
+        return "no-docker"
+    r = subprocess.run(["docker", "inspect", "-f", "{{.State.Status}}", container], capture_output=True, text=True)
+    if r.returncode != 0:
+        return "missing"
+    return (r.stdout or "").strip() or "unknown"
+
 print(f"\033[1;32m=== СВОДКА СЕРВЕРА ({domain or 'unknown'}) ===\033[0m")
 svcs = [f"caddy={svc_state('caddy')}", f"x-ui={svc_state('x-ui')}"]
 if has_uzd:
     svcs.append(f"uzd-web={svc_state('uzd-web')}")
+if has_searx:
+    svcs.append(f"searxng={docker_state('searxng')}")
 print("Сервисы:       " + " | ".join(svcs))
 if domain and web_path:
     print(f"Панель 3x-ui:  https://{domain}{web_path}")
@@ -979,12 +1079,12 @@ if has_hy:
     print("Hysteria2:     0.0.0.0:443/udp (TLS 1.3)")
 if domain and has_uzd:
     print(f"УЗД-станция:   https://{domain}/")
-if domain and has_chat:
-    print(f"ИИ-чат:        https://{domain}/chat/")
+if chat_url:
+    print(f"ИИ-чат:        {chat_url}")
 if searx_tok:
     print(f"SearXNG Token: {searx_tok}")
-    if domain:
-        print(f"SearXNG URL:   https://{domain}/chat/searxng")
+if searx_url:
+    print(f"SearXNG URL:   {searx_url}")
 
 if clients and domain and sub_path:
     print("\n\033[1;33mПодписки клиентов (обычные):\033[0m")
@@ -997,9 +1097,17 @@ if clients and domain and sub_json:
 PANELCMD
 chmod +x /usr/local/bin/panel
 
-if ! caddy validate --config "$CONF"; then
-  echo -e "${RED}ОШИБКА В CADDY КОНФИГЕ${NC}"; exit 1
+if ! caddy validate --config "$TMP_CONF" --adapter caddyfile; then
+  echo -e "${RED}ОШИБКА В CADDY КОНФИГЕ${NC}"
+  if [ -n "$OLD_CADDY_BACKUP" ] && [ -f "$OLD_CADDY_BACKUP" ]; then
+    cp "$OLD_CADDY_BACKUP" "$CONF"
+    echo -e "${YELLOW}Восстановлен старый Caddyfile из ${OLD_CADDY_BACKUP}.${NC}"
+  fi
+  exit 1
 fi
+cp "$TMP_CONF" "$CONF"
+chmod 644 "$CONF"
+
 systemctl enable caddy >/dev/null 2>&1 || true
 systemctl reset-failed x-ui caddy >/dev/null 2>&1 || true
 # При admin off перезапуск Caddy всегда выполняется через restart (не reload)
