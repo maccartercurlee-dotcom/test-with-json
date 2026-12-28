@@ -334,23 +334,43 @@ XHTTP = {
     "host": "",
     "mode": "stream-one",
     "xPaddingBytes": "100-1000",
-    "xPaddingObfsMode": False,
+    "xPaddingObfsMode": True,
     "xPaddingKey": "",
     "xPaddingHeader": "",
-    "xPaddingPlacement": "",
-    "xPaddingMethod": "",
-    "sessionPlacement": "",
-    "sessionKey": "",
+    "xPaddingPlacement": "cookie",
+    "xPaddingMethod": "tokenish",
+    "sessionIDPlacement": "",
+    "sessionIDKey": "",
+    "sessionIDTable": "Base62",
+    "sessionIDLength": "8-16",
     "seqPlacement": "",
     "seqKey": "",
     "uplinkDataPlacement": "",
     "uplinkDataKey": "",
-    "scMaxEachPostBytes": "1000000",
+    "scMaxEachPostBytes": "",
     "noSSEHeader": False,
     "scMaxBufferedPosts": 30,
     "scStreamUpServerSecs": "20-80",
     "serverMaxHeaderBytes": 0,
-    "headers": {}
+    "uplinkHTTPMethod": "",
+    "headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
+        "Accept-Language": "en-US,en;q=0.5",
+        "Accept": "text/event-stream"
+    },
+    "scMinPostsIntervalMs": "",
+    "uplinkChunkSize": 0,
+    "noGRPCHeader": False,
+    "xmux": {
+        "maxConcurrency": "16-32",
+        "maxConnections": 0,
+        "cMaxReuseTimes": 0,
+        "hMaxRequestTimes": "600-900",
+        "hMaxReusableSecs": "1800-3000",
+        "hKeepAlivePeriod": 0
+    },
+    "enableXmux": True,
+    "h2Params": {}
 }
 
 SOCKOPT = {
@@ -485,7 +505,7 @@ def get_hy_stream():
         }
     }
 
-vless_tag = f"in-{XHTTP_PORT}-xhttp"
+vless_tag = f"in-{XHTTP_PORT}-tcp"
 
 if IS_UPDATE == 0:
     for t in ("hosts", "client_inbounds", "client_traffics", "clients", "inbounds"):
@@ -613,13 +633,13 @@ else:
 
     # 1. Обновление / миграция или создание VLESS XHTTP stream-one за Caddy
     if USE_VLESS:
-        c.execute("SELECT id FROM inbounds WHERE protocol='vless'")
+        c.execute("SELECT id FROM inbounds WHERE protocol='vless' ORDER BY id ASC LIMIT 1")
         rows = c.fetchall()
         if rows:
             for (iid,) in rows:
                 c.execute(
-                    "UPDATE inbounds SET remark='VLESS-XHTTP-H2-TLS', listen='127.0.0.1', port=?, tag=?, stream_settings=? WHERE id=?",
-                    (XHTTP_PORT, vless_tag, json.dumps(get_vless_stream()), iid)
+                    "UPDATE inbounds SET remark='VLESS-XHTTP-H2-TLS', listen='127.0.0.1', port=?, tag=?, stream_settings=?, sniffing=? WHERE id=?",
+                    (XHTTP_PORT, vless_tag, json.dumps(get_vless_stream()), '{"enabled":true,"destOverride":["http","tls","quic","fakedns"]}', iid)
                 )
                 sync_vless_host(c, iid)
         else:
