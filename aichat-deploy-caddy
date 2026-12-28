@@ -183,13 +183,9 @@ deploy_files() {
   if [ -f "$WEB_DIR/index.html" ]; then
     cp "$WEB_DIR/index.html" "$WEB_DIR/index.html.bak"
   fi
-  for f in index.html manifest.json icon.svg; do
-    if [ -f "$SRC_DIR/$f" ]; then
-      cp "$SRC_DIR/$f" "$WEB_DIR/$f"
-      chmod 644 "$WEB_DIR/$f"
-    fi
-  done
-  chmod 755 "$WEB_DIR"
+  cp -rf "$SRC_DIR"/. "$WEB_DIR"/
+  find "$WEB_DIR" -type d -exec chmod 755 {} +
+  find "$WEB_DIR" -type f -exec chmod 644 {} +
 }
 
 searx_healthcheck() {
@@ -885,9 +881,15 @@ chat_snippet = f"""{searx_snippet}    # AI-CHAT START
     # AI-CHAT END"""
 
 ai_pat = re.compile(r"^[ \t]*# AI-CHAT START[ \t]*$.*?^[ \t]*# AI-CHAT END[ \t]*$", re.DOTALL | re.MULTILINE)
-if ai_pat.search(block):
+m_ai = ai_pat.search(block)
+if m_ai and re.search(r"^[ \t]*handle[ \t]*\{", m_ai.group(0), re.MULTILINE):
+    # Повторный запуск Mode 3 — обновляем существующий root-блок на месте
     new_block = ai_pat.sub(lambda _: chat_snippet, block, count=1)
 else:
+    # Если ранее был установлен Mode 1 (подпуть) — удаляем его перед заменой заглушки в корне
+    if m_ai:
+        block = re.sub(r"\n?[ \t]*# AI-CHAT START[ \t]*$.*?^[ \t]*# AI-CHAT END[ \t]*\n?", "\n", block, flags=re.DOTALL | re.MULTILINE)
+        block = re.sub(r"\n{3,}", "\n\n", block)
     handles = find_top_level_catchall_handles(block)
     www_handles = [(s, e) for (s, e) in handles if re.search(r"root\s+\*\s+/var/www/", block[s:e])]
     if www_handles:
