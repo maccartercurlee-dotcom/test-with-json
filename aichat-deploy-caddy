@@ -23,7 +23,7 @@ for arg in "$@"; do
     *.zip) CUSTOM_ZIP="$arg" ;;
     --help|-h)
       echo "Использование:"
-      echo "  aichat-deploy                  — автоустановка (Чат + SearXNG + Exa/Serper) или обновление"
+      echo "  aichat-deploy                  — спросит: только обновить или открыть выбор режима Caddy [1/2/3]"
       echo "  aichat-deploy --reconfig       — сменить путь/домен или перенастроить Caddyfile"
       echo "  aichat-deploy --no-search      — установить без Docker/SearXNG"
       echo "  aichat-deploy /путь/файл.zip   — установить/обновить из конкретного архива"
@@ -415,35 +415,72 @@ searx_ready_for_update() {
   return 0
 }
 
-# 4. Проверяем, установлен ли чат уже в Caddyfile (включая живой контейнер поиска)
-if [ "$RECONFIG" -eq 0 ] && [ -f "$WEB_DIR/index.html" ] && grep -qE "^[[:space:]]*# AI-CHAT START" "$CADDY_CONF" && searx_ready_for_update; then
-  echo "Режим: ОБНОВЛЕНИЕ (Caddy и поиск уже настроены — конфиг не трогаю)"
-  deploy_files
-  echo ""
-  echo "ГОТОВО! Интерфейс обновлён без изменения Caddy."
-  echo "Бэкап прошлой версии: $WEB_DIR/index.html.bak"
-  if [ -n "$SYNCED_SEARCH_TOKEN" ]; then
-    echo "Поиск SearXNG: токен подтянут с VPS автоматически ✓ (вводить вручную не нужно)"
-  elif [ -f "${SEARX_DIR}/token.txt" ]; then
-    echo "Токен SearXNG: $(tr -d '\r\n ' < "${SEARX_DIR}/token.txt")"
+# 4. Проверяем, установлен ли уже чат, и при каждом запуске спрашиваем действие (если не передан --reconfig)
+CHAT_INSTALLED=0
+if [ -f "$WEB_DIR/index.html" ] && grep -qE "^[[:space:]]*# AI-CHAT START" "$CADDY_CONF"; then
+  CHAT_INSTALLED=1
+fi
+
+if [ "$RECONFIG" -eq 0 ] && [ "$CHAT_INSTALLED" -eq 1 ]; then
+  SEARX_READY=0
+  if searx_ready_for_update; then
+    SEARX_READY=1
   fi
-  echo "Обнови страницу в браузере (Ctrl+F5)."
-  echo "(Если захочешь сменить путь/домен: aichat-deploy --reconfig)"
-  exit 0
+
+  echo ""
+  if [ "$SEARX_READY" -eq 1 ]; then
+    echo "Обнаружен установленный AI-чат (Caddy и поиск настроены)."
+    DEFAULT_ACTION="1"
+  else
+    echo "Обнаружен установленный AI-чат (Caddy настроен, но SearXNG не запущен или не настроен)."
+    DEFAULT_ACTION="2"
+  fi
+  echo "Что сделать?"
+  echo "  [1] Только обновить интерфейс (Caddyfile не трогать, токен SearXNG подтянуть с VPS)"
+  echo "  [2] Открыть выбор режима настройки Caddy [1/2/3]"
+  while true; do
+    read -rp "Выбери действие [1/2] (по умолчанию ${DEFAULT_ACTION}): " ACTION
+    ACTION="${ACTION:-$DEFAULT_ACTION}"
+    case "$ACTION" in
+      1|2) break ;;
+      *) echo "Введи 1 или 2." ;;
+    esac
+  done
+
+  if [ "$ACTION" = "1" ]; then
+    echo ""
+    echo "Режим: ОБНОВЛЕНИЕ (Caddyfile не трогаю)"
+    deploy_files
+    echo ""
+    echo "ГОТОВО! Интерфейс обновлён без изменения Caddy."
+    echo "Бэкап прошлой версии: $WEB_DIR/index.html.bak"
+    if [ -n "$SYNCED_SEARCH_TOKEN" ]; then
+      echo "Поиск SearXNG: токен подтянут с VPS автоматически ✓ (вводить вручную не нужно)"
+    elif [ -f "${SEARX_DIR}/token.txt" ]; then
+      echo "Токен SearXNG: $(tr -d '\r\n ' < "${SEARX_DIR}/token.txt")"
+    fi
+    echo "Обнови страницу в браузере (Ctrl+F5)."
+    exit 0
+  fi
+elif [ "$RECONFIG" -eq 0 ]; then
+  echo ""
+  echo "AI-чат ещё не добавлен в Caddyfile — открываю выбор режима настройки Caddy."
 fi
 
-# 5. Первичная установка, --reconfig или восстановление отсутствующего SearXNG
-if [ "$RECONFIG" -eq 0 ] && [ -f "$WEB_DIR/index.html" ] && grep -qE "^[[:space:]]*# AI-CHAT START" "$CADDY_CONF"; then
-  echo "Обнаружен установленный AI-чат, но контейнер SearXNG не запущен или не настроен — перехожу к настройке."
-fi
-
+# 5. Выбор режима настройки Caddy [1/2/3]
 echo ""
 echo "Как настроить Caddy?"
 echo "  [1] На ОСНОВНОЙ домен по пути (например, https://domain.com/chat/) — не трогает сайт и 3x-ui"
 echo "  [2] Добавить НОВЫЙ домен (выпустить SSL + создать блок в Caddyfile)"
 echo "  [3] Повесить в корень существующего домена/субдомена"
-read -rp "Выбери вариант [1/2/3] (по умолчанию 1): " MODE
-MODE="${MODE:-1}"
+while true; do
+  read -rp "Выбери вариант [1/2/3] (по умолчанию 1): " MODE
+  MODE="${MODE:-1}"
+  case "$MODE" in
+    1|2|3) break ;;
+    *) echo "Введи 1, 2 или 3." ;;
+  esac
+done
 
 mkdir -p /root/caddy_backups
 BACKUP_CONF="/root/caddy_backups/Caddyfile.backup-$(date +%F-%H-%M-%S)"
