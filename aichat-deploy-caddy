@@ -178,12 +178,85 @@ if [ ! -f "$SRC_DIR/index.html" ]; then
   fi
 fi
 
+SYNCED_SEARCH_TOKEN=""
+sync_searxng_token_to_web() {
+  local explicit_tok="${1:-}"
+  SYNCED_SEARCH_TOKEN="$(python3 - "$WEB_DIR" "$CADDY_CONF" "$SEARX_DIR" "$explicit_tok" << 'PYEOF'
+import json, os, re, sys
+
+web_dir, caddy_conf, searx_dir, explicit_tok = sys.argv[1:5]
+
+def clean_tok(v):
+    return str(v or "").replace('"', "").replace("'", "").replace(";", "").replace("\\", "").strip()
+
+tok = clean_tok(explicit_tok)
+
+# 1) Приоритет: активный токен из блока SEARXNG в Caddyfile (гарантированно совпадает с проверкой 403)
+if not tok and caddy_conf and os.path.isfile(caddy_conf):
+    try:
+        with open(caddy_conf, "r", encoding="utf-8", errors="ignore") as f:
+            ct = f.read()
+        m_blk = re.search(r"#\s*SEARXNG START.*?#\s*SEARXNG END", ct, re.S)
+        if m_blk:
+            m_t = re.search(r"not\s+header\s+X-Search-Token\s+(\S+)", m_blk.group(0))
+            if m_t:
+                tok = clean_tok(m_t.group(1))
+    except OSError:
+        pass
+
+# 2) Фолбэк: /opt/searxng/token.txt и /etc/searxng/token.txt
+if not tok:
+    for cand in (os.path.join(searx_dir, "token.txt"), "/opt/searxng/token.txt", "/etc/searxng/token.txt"):
+        try:
+            if os.path.isfile(cand):
+                with open(cand, "r", encoding="utf-8", errors="ignore") as f:
+                    t = clean_tok(f.read())
+                if t:
+                    tok = t
+                    break
+        except OSError:
+            pass
+
+if not tok:
+    print("")
+    sys.exit(0)
+
+os.makedirs(web_dir, exist_ok=True)
+json_path = os.path.join(web_dir, "searxng-auto.json")
+with open(json_path, "w", encoding="utf-8") as f:
+    json.dump({"ok": True, "url": "./searxng", "token": tok}, f, ensure_ascii=False)
+try:
+    os.chmod(json_path, 0o644)
+except OSError:
+    pass
+
+idx_path = os.path.join(web_dir, "index.html")
+if os.path.isfile(idx_path):
+    with open(idx_path, "r", encoding="utf-8") as f:
+        html = f.read()
+    pat = r"/\*__VPS_SEARXNG_TOKEN__\*/.*?/\*__END_VPS_SEARXNG_TOKEN__\*/"
+    repl = "/*__VPS_SEARXNG_TOKEN__*/" + json.dumps(tok, ensure_ascii=False) + "/*__END_VPS_SEARXNG_TOKEN__*/"
+    new_html, n = re.subn(pat, lambda _m: repl, html, count=1, flags=re.S)
+    if n > 0:
+        with open(idx_path, "w", encoding="utf-8") as f:
+            f.write(new_html)
+        try:
+            os.chmod(idx_path, 0o644)
+        except OSError:
+            pass
+
+print(tok)
+PYEOF
+)"
+}
+
 deploy_files() {
   mkdir -p "$WEB_DIR"
   if [ -f "$WEB_DIR/index.html" ]; then
     cp "$WEB_DIR/index.html" "$WEB_DIR/index.html.bak"
   fi
   cp -rf "$SRC_DIR"/. "$WEB_DIR"/
+  sync_searxng_token_to_web "${SEARCH_TOKEN:-}"
   find "$WEB_DIR" -type d -exec chmod 755 {} +
   find "$WEB_DIR" -type f -exec chmod 644 {} +
 }
@@ -349,7 +422,9 @@ if [ "$RECONFIG" -eq 0 ] && [ -f "$WEB_DIR/index.html" ] && grep -qE "^[[:space:
   echo ""
   echo "ГОТОВО! Интерфейс обновлён без изменения Caddy."
   echo "Бэкап прошлой версии: $WEB_DIR/index.html.bak"
-  if [ -f "${SEARX_DIR}/token.txt" ]; then
+  if [ -n "$SYNCED_SEARCH_TOKEN" ]; then
+    echo "Поиск SearXNG: токен подтянут с VPS автоматически ✓ (вводить вручную не нужно)"
+  elif [ -f "${SEARX_DIR}/token.txt" ]; then
     echo "Токен SearXNG: $(tr -d '\r\n ' < "${SEARX_DIR}/token.txt")"
   fi
   echo "Обнови страницу в браузере (Ctrl+F5)."
@@ -526,8 +601,18 @@ if searx_enabled:
 """
     else:
         auth_lines = ""
+    tok_api_lines = ""
+    if token:
+        tok_api_lines = f"""    handle {chat_path}/api/searxng-token {{
+        @bad_searx_meta not header X-Requested-With AI-Chat
+        respond @bad_searx_meta 403
+        header Content-Type "application/json; charset=utf-8"
+        header Cache-Control "no-store"
+        respond `{{"ok":true,"url":"./searxng","token":"{token}"}}` 200
+    }}
+"""
     searx_snippet = f"""    # SEARXNG START
-    handle_path {chat_path}/searxng* {{
+{tok_api_lines}    handle_path {chat_path}/searxng* {{
 {auth_lines}        reverse_proxy 127.0.0.1:{searx_port}
     }}
     # SEARXNG END
@@ -597,7 +682,7 @@ PYEOF
   echo "Прокси Serper: ./api/serper (активен)"
   if [ "$SEARX_OK" -eq 1 ]; then
     echo "URL SearXNG:   ./searxng"
-    echo "Токен SearXNG: ${SEARCH_TOKEN}"
+    echo "Токен SearXNG: подтянут автоматически ✓ (${SEARCH_TOKEN})"
   elif [ "$SKIP_SEARCH" -eq 0 ]; then
     echo "SearXNG:       НЕ запущен (маршрут /searxng не добавлен). Запусти Docker и повтори: aichat-deploy"
   fi
@@ -671,8 +756,18 @@ bind_block = f"{bind_line}\n" if bind_line.strip() else ""
 searx_block = ""
 if searx_enabled:
     auth_lines = f"        @bad_searx_tok not header X-Search-Token {token}\n        respond @bad_searx_tok 403\n" if token else ""
+    tok_api_lines = ""
+    if token:
+        tok_api_lines = f"""    handle /api/searxng-token {{
+        @bad_searx_meta not header X-Requested-With AI-Chat
+        respond @bad_searx_meta 403
+        header Content-Type "application/json; charset=utf-8"
+        header Cache-Control "no-store"
+        respond `{{"ok":true,"url":"./searxng","token":"{token}"}}` 200
+    }}
+"""
     searx_block = f"""    # SEARXNG START
-    handle_path /searxng* {{
+{tok_api_lines}    handle_path /searxng* {{
 {auth_lines}        reverse_proxy 127.0.0.1:{searx_port}
     }}
     # SEARXNG END
@@ -732,7 +827,7 @@ PYEOF
   echo "Прокси Serper: ./api/serper (активен)"
   if [ "$SEARX_OK" -eq 1 ]; then
     echo "URL SearXNG:   ./searxng"
-    echo "Токен SearXNG: ${SEARCH_TOKEN}"
+    echo "Токен SearXNG: подтянут автоматически ✓ (${SEARCH_TOKEN})"
   elif [ "$SKIP_SEARCH" -eq 0 ]; then
     echo "SearXNG:       НЕ запущен (маршрут /searxng не добавлен). Запусти Docker и повтори: aichat-deploy --reconfig"
   fi
@@ -849,8 +944,18 @@ block = re.sub(r"\n?[ \t]*# SEARXNG START[ \t]*$.*?^[ \t]*# SEARXNG END[ \t]*\n?
 searx_snippet = ""
 if searx_enabled:
     auth_lines = f"        @bad_searx_tok not header X-Search-Token {token}\n        respond @bad_searx_tok 403\n" if token else ""
+    tok_api_lines = ""
+    if token:
+        tok_api_lines = f"""    handle /api/searxng-token {{
+        @bad_searx_meta not header X-Requested-With AI-Chat
+        respond @bad_searx_meta 403
+        header Content-Type "application/json; charset=utf-8"
+        header Cache-Control "no-store"
+        respond `{{"ok":true,"url":"./searxng","token":"{token}"}}` 200
+    }}
+"""
     searx_snippet = f"""    # SEARXNG START
-    handle_path /searxng* {{
+{tok_api_lines}    handle_path /searxng* {{
 {auth_lines}        reverse_proxy 127.0.0.1:{searx_port}
     }}
     # SEARXNG END
@@ -927,7 +1032,7 @@ PYEOF
   echo "Прокси Serper: ./api/serper (активен)"
   if [ "$SEARX_OK" -eq 1 ]; then
     echo "URL SearXNG:   ./searxng"
-    echo "Токен SearXNG: ${SEARCH_TOKEN}"
+    echo "Токен SearXNG: подтянут автоматически ✓ (${SEARCH_TOKEN})"
   elif [ "$SKIP_SEARCH" -eq 0 ]; then
     echo "SearXNG:       НЕ запущен (маршрут /searxng не добавлен). Запусти Docker и повтори: aichat-deploy --reconfig"
   fi
