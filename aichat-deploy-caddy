@@ -470,7 +470,7 @@ fi
 # 5. Выбор режима настройки Caddy [1/2/3]
 echo ""
 echo "Как настроить Caddy?"
-echo "  [1] На ОСНОВНОЙ домен по пути (например, https://domain.com/chat/) — не трогает сайт и 3x-ui"
+echo "  [1] На ОСНОВНОЙ домен (по пути /chat/ или в корень / без пути)"
 echo "  [2] Добавить НОВЫЙ домен (выпустить SSL + создать блок в Caddyfile)"
 echo "  [3] Повесить в корень существующего домена/субдомена"
 while true; do
@@ -524,18 +524,28 @@ PYEOF
   TARGET_DOMAIN="$(echo "$TARGET_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|:[0-9]+$||; s|[[:space:]]||g')"
   [ -z "$TARGET_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
 
-  read -rp "Введи путь для чата (например, chat или ai) [chat]: " RAW_PATH
+  read -rp "Введи путь для чата (например, chat, ai или / для корня без пути) [chat]: " RAW_PATH
   RAW_PATH="${RAW_PATH:-chat}"
-  CHAT_PATH="/$(echo "$RAW_PATH" | sed 's|^/*||; s|/*$||')"
-  [ "$CHAT_PATH" = "/" ] && { echo "Ошибка: путь не может быть пустым или '/'."; exit 1; }
+  RAW_PATH="$(echo "$RAW_PATH" | sed 's|^[[:space:]]*||; s|[[:space:]]*$||')"
+  if [ "$RAW_PATH" = "/" ] || [ "$RAW_PATH" = "root" ]; then
+    CHAT_PATH="/"
+  else
+    CHAT_PATH="/$(echo "$RAW_PATH" | sed 's|^/*||; s|/*$||')"
+  fi
 
-  setup_searxng "https://${TARGET_DOMAIN}${CHAT_PATH}/searxng/" "$SEARX_PORT"
+  if [ "$CHAT_PATH" = "/" ]; then
+    setup_searxng "https://${TARGET_DOMAIN}/searxng/" "$SEARX_PORT"
+  else
+    setup_searxng "https://${TARGET_DOMAIN}${CHAT_PATH}/searxng/" "$SEARX_PORT"
+  fi
 
   python3 - "$TMP_CADDY" "$TARGET_DOMAIN" "$CHAT_PATH" "$WEB_DIR" "$SEARX_PORT" "$SEARCH_TOKEN" "$SEARX_OK" << 'PYEOF'
 import re, sys
 
 conf_path, domain, chat_path, web_dir, searx_port, token, searx_ok = sys.argv[1:8]
 searx_enabled = (searx_ok == "1")
+is_root = (chat_path == "/")
+prefix = "" if is_root else chat_path
 
 with open(conf_path, "r", encoding="utf-8") as f:
     txt = f.read()
@@ -554,7 +564,6 @@ def find_site_block(content, dom):
         if ch == "\n":
             in_line_comment = False
         elif not in_line_comment and ch == "#":
-            # В Caddy комментарии начинаются с # в начале строки или после пробела
             if i == 0 or content[i - 1] in " \t\n":
                 in_line_comment = True
         elif not in_line_comment:
@@ -570,7 +579,6 @@ def find_site_block(content, dom):
 def find_top_level_catchall_handles(block):
     """Возвращает [(start, end)] всех top-level catch-all `handle { ... }` внутри site-блока."""
     res = []
-    # Проходим построчно, отслеживая глубину внутри site-блока (начинается с depth=1 после первой '{')
     first_brace = block.find("{")
     if first_brace == -1:
         return res
@@ -580,7 +588,6 @@ def find_top_level_catchall_handles(block):
     in_comment = False
     while i < n:
         if depth == 1 and not in_comment:
-            # Проверяем начало строки на catch-all `handle {`
             if i == 0 or block[i - 1] == "\n":
                 m = re.match(r"[ \t]*handle[ \t]*\{", block[i:])
                 if m:
@@ -640,7 +647,7 @@ if searx_enabled:
         auth_lines = ""
     tok_api_lines = ""
     if token:
-        tok_api_lines = f"""    handle {chat_path}/api/searxng-token {{
+        tok_api_lines = f"""    handle {prefix}/api/searxng-token {{
         @bad_searx_meta not header X-Requested-With AI-Chat
         respond @bad_searx_meta 403
         header Content-Type "application/json; charset=utf-8"
@@ -649,13 +656,38 @@ if searx_enabled:
     }}
 """
     searx_snippet = f"""    # SEARXNG START
-{tok_api_lines}    handle_path {chat_path}/searxng* {{
+{tok_api_lines}    handle_path {prefix}/searxng* {{
 {auth_lines}        reverse_proxy 127.0.0.1:{searx_port}
     }}
     # SEARXNG END
 """
 
-chat_snippet = f"""    # AI-CHAT START
+if is_root:
+    chat_snippet = f"""    # AI-CHAT START
+    handle /api/exa {{
+        rewrite * /search
+        reverse_proxy https://api.exa.ai {{
+            header_up Host api.exa.ai
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    handle /api/serper {{
+        rewrite * /search
+        reverse_proxy https://google.serper.dev {{
+            header_up Host google.serper.dev
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    handle {{
+        root * {web_dir}
+        try_files {{path}} {{path}}/ /index.html
+        file_server
+    }}
+    # AI-CHAT END"""
+else:
+    chat_snippet = f"""    # AI-CHAT START
     handle {chat_path}/api/exa {{
         rewrite * /search
         reverse_proxy https://api.exa.ai {{
@@ -682,18 +714,37 @@ chat_snippet = f"""    # AI-CHAT START
 
 full_snippet = searx_snippet + chat_snippet
 
-# Вставка с учётом любого отступа (пробелы / табы / без отступа)
-m_uzd = re.search(r"^[ \t]*# >>> UZD-WEB-STATION START >>>", block, flags=re.MULTILINE)
-if m_uzd:
-    pos = m_uzd.start()
-    new_block = block[:pos] + full_snippet + "\n" + block[pos:]
-else:
+if is_root:
     handles = find_top_level_catchall_handles(block)
-    if handles:
-        pos = handles[-1][0]
-        new_block = block[:pos] + full_snippet + "\n" + block[pos:]
+    www_handles = [(s, e) for (s, e) in handles if re.search(r"root\s+\*\s+/var/www/", block[s:e])]
+    if www_handles:
+        s, e = www_handles[-1]
+        new_block = block[:s] + full_snippet + block[e:]
+    elif handles:
+        s, e = handles[-1]
+        new_block = block[:s] + full_snippet + block[e:]
+    elif re.search(r"^[ \t]*root\s+\*\s+/var/www/\S+[ \t]*\n[ \t]*file_server\b", block, re.MULTILINE):
+        new_block = re.sub(
+            r"^[ \t]*root\s+\*\s+/var/www/\S+[ \t]*\n[ \t]*file_server\b",
+            lambda _: full_snippet,
+            block,
+            count=1,
+            flags=re.MULTILINE,
+        )
     else:
         new_block = block[:-1].rstrip() + "\n" + full_snippet + "\n}"
+else:
+    m_uzd = re.search(r"^[ \t]*# >>> UZD-WEB-STATION START >>>", block, flags=re.MULTILINE)
+    if m_uzd:
+        pos = m_uzd.start()
+        new_block = block[:pos] + full_snippet + "\n" + block[pos:]
+    else:
+        handles = find_top_level_catchall_handles(block)
+        if handles:
+            pos = handles[-1][0]
+            new_block = block[:pos] + full_snippet + "\n" + block[pos:]
+        else:
+            new_block = block[:-1].rstrip() + "\n" + full_snippet + "\n}"
 
 # Обязательная проверка, что маркеры действительно вставлены
 if "# AI-CHAT START" not in new_block or "# AI-CHAT END" not in new_block:
@@ -714,7 +765,11 @@ PYEOF
   echo "=================================================="
   echo "  ГОТОВО! Всё настроено автоматически!"
   echo "=================================================="
-  echo "Чат:           https://${TARGET_DOMAIN}${CHAT_PATH}/"
+  if [ "$CHAT_PATH" = "/" ]; then
+    echo "Чат:           https://${TARGET_DOMAIN}/"
+  else
+    echo "Чат:           https://${TARGET_DOMAIN}${CHAT_PATH}/"
+  fi
   echo "Прокси Exa:    ./api/exa (активен)"
   echo "Прокси Serper: ./api/serper (активен)"
   if [ "$SEARX_OK" -eq 1 ]; then
@@ -1037,6 +1092,9 @@ else:
     if www_handles:
         s, e = www_handles[-1]
         new_block = block[:s] + chat_snippet + block[e:]
+    elif handles:
+        s, e = handles[-1]
+        new_block = block[:s] + chat_snippet + block[e:]
     elif re.search(r"^[ \t]*root\s+\*\s+/var/www/\S+[ \t]*\n[ \t]*file_server\b", block, re.MULTILINE):
         new_block = re.sub(
             r"^[ \t]*root\s+\*\s+/var/www/\S+[ \t]*\n[ \t]*file_server\b",
@@ -1046,8 +1104,7 @@ else:
             flags=re.MULTILINE,
         )
     else:
-        print(f"Ошибка: не удалось найти блок заглушки внутри {domain}", file=sys.stderr)
-        sys.exit(3)
+        new_block = block[:-1].rstrip() + "\n" + chat_snippet + "\n}"
 
 if "# AI-CHAT START" not in new_block or "# AI-CHAT END" not in new_block:
     print("Ошибка: не удалось вставить блок AI-CHAT в Caddyfile!", file=sys.stderr)
