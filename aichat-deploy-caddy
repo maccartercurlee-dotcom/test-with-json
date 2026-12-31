@@ -12,20 +12,26 @@ CADDY_CONF="/etc/caddy/Caddyfile"
 SEARX_DIR="/opt/searxng"
 SEARX_CFG_DIR="${SEARX_DIR}/config"
 SEARX_PORT="${SEARX_PORT:-8888}"
+SEARX_MEM_LIMIT="${SEARX_MEM_LIMIT:-256m}"
+SEARX_MEM_SWAP="${SEARX_MEM_SWAP:-512m}"
+SWAP_SIZE_GB="${SWAP_SIZE_GB:-3}"
 RECONFIG=0
 SKIP_SEARCH=0
+SKIP_VPS_OPT=0
 CUSTOM_ZIP=""
 
 for arg in "$@"; do
   case "$arg" in
     --reconfig|-r) RECONFIG=1 ;;
     --no-search) SKIP_SEARCH=1 ;;
+    --no-opt) SKIP_VPS_OPT=1 ;;
     *.zip) CUSTOM_ZIP="$arg" ;;
     --help|-h)
       echo "Использование:"
       echo "  aichat-deploy                  — спросит: только обновить или открыть выбор режима Caddy [1/2/3]"
       echo "  aichat-deploy --reconfig       — сменить путь/домен или перенастроить Caddyfile"
       echo "  aichat-deploy --no-search      — установить без Docker/SearXNG"
+      echo "  aichat-deploy --no-opt         — пропустить создание swap и оптимизацию служб VPS"
       echo "  aichat-deploy /путь/файл.zip   — установить/обновить из конкретного архива"
       exit 0
       ;;
@@ -49,6 +55,100 @@ if [ ! -f "$CADDY_CONF" ]; then
   echo "Ошибка: не найден файл $CADDY_CONF."
   exit 1
 fi
+
+# 1.5. Оптимизация VPS: Swap 3 ГБ + отключение ненужных служб + лимит логов journald
+optimize_vps() {
+  if [ "$SKIP_VPS_OPT" -eq 1 ]; then
+    echo "Пропускаю оптимизацию VPS (--no-opt)."
+    return 0
+  fi
+
+  echo ""
+  echo "[VPS] Проверяю swap (${SWAP_SIZE_GB} ГБ), службы и логи..."
+
+  # --- Swap ---
+  local cur_swap_mb target_swap_mb need_mb avail_mb
+  cur_swap_mb="$(free -m 2>/dev/null | awk '/^Swap:/ {print $2}' || echo 0)"
+  cur_swap_mb="${cur_swap_mb:-0}"
+  target_swap_mb=$((SWAP_SIZE_GB * 1024))
+
+  if [ "$cur_swap_mb" -lt $((target_swap_mb - 128)) ]; then
+    avail_mb="$(df -m --output=avail / 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0)"
+    avail_mb="${avail_mb:-0}"
+    need_mb=$((target_swap_mb + 512))
+    if [ "$avail_mb" -lt "$need_mb" ]; then
+      echo "  -> Недостаточно места на диске для swap ${SWAP_SIZE_GB} ГБ (свободно ${avail_mb} МБ) — пропускаю."
+    else
+      echo "  -> Создаю файл подкачки /swapfile на ${SWAP_SIZE_GB} ГБ..."
+      if [ -f /swapfile ]; then
+        swapoff /swapfile 2>/dev/null || true
+        rm -f /swapfile
+      fi
+      if ! fallocate -l "${SWAP_SIZE_GB}G" /swapfile 2>/dev/null; then
+        rm -f /swapfile
+        dd if=/dev/zero of=/swapfile bs=1M count="${target_swap_mb}" status=none || true
+      fi
+      if [ -f /swapfile ] && chmod 600 /swapfile && mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
+        grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        echo "  -> Swap ${SWAP_SIZE_GB} ГБ активирован и добавлен в /etc/fstab."
+      else
+        echo "  -> Предупреждение: не удалось включить swap (возможно, ограничение виртуализации VPS)."
+        rm -f /swapfile
+      fi
+    fi
+  else
+    echo "  -> Swap уже настроен (${cur_swap_mb} МБ)."
+  fi
+
+  if [ ! -f /etc/sysctl.d/99-swap.conf ] || ! grep -q "vm.swappiness=10" /etc/sysctl.d/99-swap.conf 2>/dev/null; then
+    cat << 'SWAPEOF' > /etc/sysctl.d/99-swap.conf
+vm.swappiness=10
+vm.vfs_cache_pressure=50
+SWAPEOF
+    sysctl -p /etc/sysctl.d/99-swap.conf >/dev/null 2>&1 || true
+  fi
+
+  # --- Отключение ненужных служб ---
+  local services=(
+    snapd.service snapd.socket snapd.seeded.service
+    multipathd.service multipathd.socket
+    ModemManager.service
+    udisks2.service
+    packagekit.service
+    apport.service
+    fwupd.service
+    cups.service cups-browsed.service
+    avahi-daemon.service avahi-daemon.socket
+    bluetooth.service
+    accounts-daemon.service
+  )
+  local disabled_cnt=0
+  local svc
+  for svc in "${services[@]}"; do
+    if systemctl is-enabled "$svc" >/dev/null 2>&1 || systemctl is-active "$svc" >/dev/null 2>&1; then
+      systemctl disable --now "$svc" >/dev/null 2>&1 || true
+      echo "  -> Отключена служба: $svc"
+      disabled_cnt=$((disabled_cnt + 1))
+    fi
+  done
+  if [ "$disabled_cnt" -eq 0 ]; then
+    echo "  -> Лишние службы уже отключены."
+  fi
+
+  # --- Лимит логов journald ---
+  if [ ! -f /etc/systemd/journald.conf.d/size.conf ] || ! grep -q "SystemMaxUse=100M" /etc/systemd/journald.conf.d/size.conf 2>/dev/null; then
+    mkdir -p /etc/systemd/journald.conf.d
+    cat << 'JEOF' > /etc/systemd/journald.conf.d/size.conf
+[Journal]
+SystemMaxUse=100M
+JEOF
+    systemctl restart systemd-journald >/dev/null 2>&1 || true
+    journalctl --vacuum-size=100M >/dev/null 2>&1 || true
+    echo "  -> Логи journald ограничены до 100M."
+  fi
+}
+
+optimize_vps
 
 # 2. Автопоиск самой свежей версии *ai-chat*.zip (GitHub Releases -> локальные папки)
 GITHUB_REPO="maccartercurlee-dotcom/test-with-json"
@@ -314,7 +414,7 @@ setup_searxng() {
     chmod 600 "${SEARX_DIR}/token.txt"
   fi
 
-  # Если контейнер searxng уже работает, совпадает base_url и отвечает JSON — не пересоздаём
+  # Если контейнер searxng уже работает, совпадает base_url и отвечает JSON — не пересоздаём, но обновляем лимит памяти
   if docker ps --format '{{.Names}}' | grep -qx 'searxng'; then
     local existing_port existing_base
     existing_port="$(docker port searxng 8080/tcp 2>/dev/null | head -n1 | awk -F: '{print $NF}' || true)"
@@ -322,7 +422,8 @@ setup_searxng() {
     if [ -n "$existing_port" ] && [ "$existing_base" = "$base_url" ] && searx_healthcheck "$existing_port"; then
       SEARX_PORT="$existing_port"
       SEARX_OK=1
-      echo "  -> Контейнер searxng уже работает и отвечает JSON на 127.0.0.1:${SEARX_PORT}."
+      docker update --memory="${SEARX_MEM_LIMIT}" --memory-swap="${SEARX_MEM_SWAP}" searxng >/dev/null 2>&1 || true
+      echo "  -> Контейнер searxng уже работает и отвечает JSON на 127.0.0.1:${SEARX_PORT} (лимит RAM: ${SEARX_MEM_LIMIT})."
       return 0
     fi
     echo "  -> Существующий контейнер searxng требует обновления (порт/URL/healthcheck) — пересоздаю..."
@@ -373,7 +474,7 @@ outgoing:
 SEARXEOF
   chmod 644 "${SEARX_CFG_DIR}/settings.yml"
 
-  echo "  -> Запускаю контейнер searxng на 127.0.0.1:${SEARX_PORT}..."
+  echo "  -> Запускаю контейнер searxng на 127.0.0.1:${SEARX_PORT} (лимит RAM: ${SEARX_MEM_LIMIT}, swap: ${SEARX_MEM_SWAP})..."
   if ! (docker pull -q searxng/searxng:latest >/dev/null 2>&1 || docker pull searxng/searxng:latest); then
     echo "  -> Предупреждение: не удалось скачать образ searxng/searxng:latest. Пропускаю SearXNG."
     SEARCH_TOKEN=""
@@ -383,6 +484,8 @@ SEARXEOF
   if ! docker run -d \
     --name searxng \
     --restart unless-stopped \
+    --memory="${SEARX_MEM_LIMIT}" \
+    --memory-swap="${SEARX_MEM_SWAP}" \
     -p "127.0.0.1:${SEARX_PORT}:8080" \
     -v "${SEARX_CFG_DIR}:/etc/searxng:rw" \
     -e "SEARXNG_BASE_URL=${base_url}" \
@@ -450,6 +553,9 @@ if [ "$RECONFIG" -eq 0 ] && [ "$CHAT_INSTALLED" -eq 1 ]; then
   if [ "$ACTION" = "1" ]; then
     echo ""
     echo "Режим: ОБНОВЛЕНИЕ (Caddyfile не трогаю)"
+    if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' | grep -qx 'searxng'; then
+      docker update --memory="${SEARX_MEM_LIMIT}" --memory-swap="${SEARX_MEM_SWAP}" searxng >/dev/null 2>&1 || true
+    fi
     deploy_files
     echo ""
     echo "ГОТОВО! Интерфейс обновлён без изменения Caddy."
