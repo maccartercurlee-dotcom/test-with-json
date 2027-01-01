@@ -2,6 +2,18 @@
 set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
+ask() {
+  local _prompt="$1"
+  local _var="$2"
+  local _ans=""
+  if [ -t 0 ]; then
+    read -rp "$_prompt" _ans || true
+  elif [ -r /dev/tty ]; then
+    read -rp "$_prompt" _ans </dev/tty || true
+  fi
+  printf -v "$_var" '%s' "$_ans"
+}
+
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   echo "Ошибка: запусти от root (например: sudo aichat-deploy)"
   exit 1
@@ -39,9 +51,9 @@ for arg in "$@"; do
 done
 
 # 1. Проверка зависимостей
-if ! command -v unzip >/dev/null 2>&1; then
-  echo "Устанавливаю unzip..."
-  apt-get update -qq && apt-get install -y -qq unzip
+if ! command -v unzip >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+  echo "Устанавливаю unzip и curl..."
+  apt-get update -qq && apt-get install -y -qq unzip curl
 fi
 if ! command -v python3 >/dev/null 2>&1; then
   echo "Ошибка: на сервере не найден python3."
@@ -163,13 +175,16 @@ if [ -n "$CUSTOM_ZIP" ]; then
 else
   echo "Проверяю самую свежую версию AI-чата на GitHub Releases..."
   GH_INFO="$(python3 - "$GITHUB_REPO" <<'PYEOF' 2>/dev/null || true
-import json, sys, urllib.request
+import json, re, sys, urllib.request
 repo = sys.argv[1]
 headers = {"User-Agent": "aichat-deploy", "Accept": "application/vnd.github+json"}
+def parse_ver(name):
+    m = re.search(r"v(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?", name.lower())
+    return tuple(int(g) if g is not None else 0 for g in m.groups()) if m else (0, 0, 0, 0)
 candidates = []
 try:
-    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=30", headers=headers)
-    with urllib.request.urlopen(req, timeout=8) as r:
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=50", headers=headers)
+    with urllib.request.urlopen(req, timeout=10) as r:
         releases = json.loads(r.read().decode("utf-8"))
     for rel in releases:
         if rel.get("draft"):
@@ -179,27 +194,33 @@ try:
             low = name.lower()
             if low.endswith(".zip") and ("ai-chat" in low or "aichat" in low):
                 ts = a.get("updated_at") or a.get("created_at") or rel.get("published_at") or ""
-                candidates.append((ts, name, a.get("browser_download_url", "")))
+                size = int(a.get("size") or 0)
+                candidates.append((parse_ver(name), ts, name, size, a.get("browser_download_url", "")))
     if candidates:
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        _, name, url = candidates[0]
-        print(f"{name}|{url}")
+        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        _, _, name, size, url = candidates[0]
+        print(f"{name}|{size}|{url}")
 except Exception:
     pass
 PYEOF
 )"
   if [ -n "$GH_INFO" ]; then
-    GH_NAME="${GH_INFO%%|*}"
-    GH_URL="${GH_INFO#*|}"
+    IFS='|' read -r GH_NAME GH_SIZE GH_URL <<< "$GH_INFO"
     TARGET_ZIP="/opt/${GH_NAME}"
-    if [ -f "$TARGET_ZIP" ]; then
+    LOCAL_SIZE=0
+    [ -f "$TARGET_ZIP" ] && LOCAL_SIZE="$(stat -c '%s' "$TARGET_ZIP" 2>/dev/null || echo 0)"
+    if [ -f "$TARGET_ZIP" ] && { [ "${GH_SIZE:-0}" -eq 0 ] || [ "$LOCAL_SIZE" = "$GH_SIZE" ]; }; then
       echo "  -> Самая свежая версия уже скачана: $TARGET_ZIP"
       LATEST_ZIP="$TARGET_ZIP"
     else
       echo "  -> Найдена новая версия на GitHub: $GH_NAME"
       mkdir -p /opt
-      if curl -fSL -o "$TARGET_ZIP" "$GH_URL"; then
+      TMP_DL="${TARGET_ZIP}.tmp.$$"
+      if curl -fsSL --retry 2 --connect-timeout 15 -o "$TMP_DL" "$GH_URL" && [ -s "$TMP_DL" ]; then
+        mv -f "$TMP_DL" "$TARGET_ZIP"
         LATEST_ZIP="$TARGET_ZIP"
+      else
+        rm -f "$TMP_DL"
       fi
     fi
   fi
@@ -542,7 +563,7 @@ if [ "$RECONFIG" -eq 0 ] && [ "$CHAT_INSTALLED" -eq 1 ]; then
   echo "  [1] Только обновить интерфейс (Caddyfile не трогать, токен SearXNG подтянуть с VPS)"
   echo "  [2] Открыть выбор режима настройки Caddy [1/2/3]"
   while true; do
-    read -rp "Выбери действие [1/2] (по умолчанию ${DEFAULT_ACTION}): " ACTION
+    ask "Выбери действие [1/2] (по умолчанию ${DEFAULT_ACTION}): " ACTION
     ACTION="${ACTION:-$DEFAULT_ACTION}"
     case "$ACTION" in
       1|2) break ;;
@@ -580,7 +601,7 @@ echo "  [1] На ОСНОВНОЙ домен (по пути /chat/ или в к�
 echo "  [2] Добавить НОВЫЙ домен (выпустить SSL + создать блок в Caddyfile)"
 echo "  [3] Повесить в корень существующего домена/субдомена"
 while true; do
-  read -rp "Выбери вариант [1/2/3] (по умолчанию 1): " MODE
+  ask "Выбери вариант [1/2/3] (по умолчанию 1): " MODE
   MODE="${MODE:-1}"
   case "$MODE" in
     1|2|3) break ;;
@@ -622,15 +643,15 @@ print(m.group(1).strip() if m else "")
 PYEOF
 )"
   if [ -n "$DETECTED_DOMAIN" ]; then
-    read -rp "Основной домен [${DETECTED_DOMAIN}]: " RAW_DOMAIN
+    ask "Основной домен [${DETECTED_DOMAIN}]: " RAW_DOMAIN
     TARGET_DOMAIN="${RAW_DOMAIN:-$DETECTED_DOMAIN}"
   else
-    read -rp "Введи основной домен (например, example.com): " TARGET_DOMAIN
+    ask "Введи основной домен (например, example.com): " TARGET_DOMAIN
   fi
   TARGET_DOMAIN="$(echo "$TARGET_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|:[0-9]+$||; s|[[:space:]]||g')"
   [ -z "$TARGET_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
 
-  read -rp "Введи путь для чата (например, chat, ai или / для корня без пути) [chat]: " RAW_PATH
+  ask "Введи путь для чата (например, chat, ai или / для корня без пути) [chat]: " RAW_PATH
   RAW_PATH="${RAW_PATH:-chat}"
   RAW_PATH="$(echo "$RAW_PATH" | sed 's|^[[:space:]]*||; s|[[:space:]]*$||')"
   if [ "$RAW_PATH" = "/" ] || [ "$RAW_PATH" = "root" ]; then
@@ -786,6 +807,14 @@ if is_root:
             header_up -Referer
         }}
     }}
+    handle /api/serper-images {{
+        rewrite * /images
+        reverse_proxy https://google.serper.dev {{
+            header_up Host google.serper.dev
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
     handle {{
         root * {web_dir}
         try_files {{path}} {{path}}/ /index.html
@@ -804,6 +833,14 @@ else:
     }}
     handle {chat_path}/api/serper {{
         rewrite * /search
+        reverse_proxy https://google.serper.dev {{
+            header_up Host google.serper.dev
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    handle {chat_path}/api/serper-images {{
+        rewrite * /images
         reverse_proxy https://google.serper.dev {{
             header_up Host google.serper.dev
             header_up -Origin
@@ -888,7 +925,7 @@ PYEOF
   echo "=================================================="
 
 elif [ "$MODE" = "2" ]; then
-  read -rp "Введи новый домен (например, agema2027.ru): " NEW_DOMAIN
+  ask "Введи новый домен (например, agema2027.ru): " NEW_DOMAIN
   NEW_DOMAIN="$(echo "$NEW_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|:[0-9]+$||; s|[[:space:]]||g')"
   [ -z "$NEW_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
 
@@ -904,7 +941,7 @@ PYEOF
 )"
 
   echo "Найден HTTPS-порт Caddy: ${DETECTED_PORT} (bind: ${DETECTED_BIND})"
-  read -rp "Нажми Enter чтобы оставить порт ${DETECTED_PORT}, или введи свой: " CUSTOM_PORT
+  ask "Нажми Enter чтобы оставить порт ${DETECTED_PORT}, или введи свой: " CUSTOM_PORT
   CADDY_PORT="${CUSTOM_PORT:-$DETECTED_PORT}"
 
   if ! command -v certbot >/dev/null 2>&1; then
@@ -992,6 +1029,14 @@ https://{domain}:{port} {{
             header_up -Referer
         }}
     }}
+    handle /api/serper-images {{
+        rewrite * /images
+        reverse_proxy https://google.serper.dev {{
+            header_up Host google.serper.dev
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
     handle {{
         root * {web_dir}
         try_files {{path}} {{path}}/ /index.html
@@ -1044,7 +1089,7 @@ PYEOF
   [ -z "$DOMAINS_LIST" ] && { echo "Ошибка: в $CADDY_CONF не найдено ни одного HTTPS-домена."; exit 1; }
   echo "Доступные домены в Caddyfile:"
   echo "$DOMAINS_LIST" | nl -w2 -s') '
-  read -rp "Введи имя домена из списка: " TARGET_DOMAIN
+  ask "Введи имя домена из списка: " TARGET_DOMAIN
   TARGET_DOMAIN="$(echo "$TARGET_DOMAIN" | sed -E 's|^https?://||; s|/.*$||; s|:[0-9]+$||; s|[[:space:]]||g')"
   [ -z "$TARGET_DOMAIN" ] && { echo "Ошибка: домен не указан."; exit 1; }
 
@@ -1170,6 +1215,14 @@ chat_snippet = f"""{searx_snippet}    # AI-CHAT START
     }}
     handle /api/serper {{
         rewrite * /search
+        reverse_proxy https://google.serper.dev {{
+            header_up Host google.serper.dev
+            header_up -Origin
+            header_up -Referer
+        }}
+    }}
+    handle /api/serper-images {{
+        rewrite * /images
         reverse_proxy https://google.serper.dev {{
             header_up Host google.serper.dev
             header_up -Origin
