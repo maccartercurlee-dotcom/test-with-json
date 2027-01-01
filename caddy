@@ -1,10 +1,23 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -eo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+ask() {
+    local _prompt="$1"
+    local _var="$2"
+    local _ans=""
+    if [ -t 0 ]; then
+        read -rp "$_prompt" _ans || true
+    elif [ -r /dev/tty ]; then
+        read -rp "$_prompt" _ans </dev/tty || true
+    fi
+    printf -v "$_var" '%s' "$_ans"
+}
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     echo -e "${RED}Запустите скрипт от имени root (sudo bash $0)${NC}"; exit 1
 fi
-clear
+[ -t 1 ] && clear || true
 echo -e "${GREEN}=== VPN INSTALLER (3x-ui + VLESS XHTTP Reality + Hysteria2 + Caddy) ===${NC}"
 echo ""
 # ============================================================
@@ -13,16 +26,16 @@ echo ""
 echo -e "${YELLOW}Режим домена:${NC}"
 echo "  1) Один домен (только example.com)"
 echo "  2) Домен + субдомены (example.com + sub1.example.com ...)"
-read -rp "Выбор [1]: " DOMAIN_MODE
+ask "Выбор [1]: " DOMAIN_MODE
 DOMAIN_MODE=${DOMAIN_MODE:-1}
 [[ "$DOMAIN_MODE" =~ ^[12]$ ]] || { echo -e "${RED}Некорректный выбор${NC}"; exit 1; }
-read -rp "Основной домен (например, example.com): " RAW_DOMAIN
+ask "Основной домен (например, example.com): " RAW_DOMAIN
 DOMAIN=$(echo "$RAW_DOMAIN" | tr -cd 'a-zA-Z0-9.-' | sed 's/^\.*//;s/\.*$//')
 [ -z "$DOMAIN" ] && { echo -e "${RED}Домен пуст${NC}"; exit 1; }
 SUBDOMAINS=""
 ALL_DOMAINS="$DOMAIN"
 if [ "$DOMAIN_MODE" = "2" ]; then
-    read -rp "Субдомены через пробел (без .$DOMAIN, например: sub1 sub2): " RAW_SUBS
+    ask "Субдомены через пробел (без .$DOMAIN, например: sub1 sub2): " RAW_SUBS
     SUBDOMAINS=$(echo "$RAW_SUBS" | tr ',' ' ' | tr -cd 'a-zA-Z0-9- ' | xargs || true)
     if [ -z "$SUBDOMAINS" ]; then
         echo -e "${YELLOW}Субдомены не указаны — работаем как с одним доменом.${NC}"
@@ -34,7 +47,7 @@ fi
 #  2. ПРОТОКОЛЫ
 # ============================================================
 echo -e "${YELLOW}Протоколы (1=VLESS, 2=Hysteria2, '1 2'=оба) [1 2]:${NC}"
-read -rp "Выбор: " RAW_PROTOCOLS
+ask "Выбор: " RAW_PROTOCOLS
 [ -z "$RAW_PROTOCOLS" ] && RAW_PROTOCOLS="1 2"
 USE_VLESS=0; USE_HY=0
 for p in $RAW_PROTOCOLS; do
@@ -55,15 +68,15 @@ command -v caddy >/dev/null 2>&1 && HAS_CADDY=1
 if [ "$HAS_XUI" -eq 1 ]; then
     echo ""
     echo -e "${YELLOW}Найдена существующая 3x-ui (/etc/x-ui/x-ui.db)${NC}"
-    read -rp "Сохранить данные 3x-ui (клиенты, инбаунды, ключи)? [Y/n]: " ANS
+    ask "Сохранить данные 3x-ui (клиенты, инбаунды, ключи)? [Y/n]: " ANS
     case "$ANS" in [Nn]*) KEEP_XUI=0 ;; *) KEEP_XUI=1 ;; esac
 fi
 if [ "$HAS_CADDY" -eq 1 ]; then
-    read -rp "Сохранить пакет Caddy (Caddyfile всё равно будет перезаписан)? [Y/n]: " ANS
+    ask "Сохранить пакет Caddy и маршруты приложений (УЗД/ИИ-чат, если были)? [Y/n]: " ANS
     case "$ANS" in [Nn]*) KEEP_CADDY=0 ;; *) KEEP_CADDY=1 ;; esac
 fi
 if [ "$HAS_CERT" -eq 1 ]; then
-    read -rp "Сохранить существующий сертификат для $DOMAIN? [Y/n]: " ANS
+    ask "Сохранить существующий сертификат для $DOMAIN? [Y/n]: " ANS
     case "$ANS" in [Nn]*) KEEP_CERT=0 ;; *) KEEP_CERT=1 ;; esac
 fi
 echo ""
@@ -82,9 +95,15 @@ sysctl --system >/dev/null 2>&1 || true
 systemctl stop x-ui caddy nginx >/dev/null 2>&1 || true
 systemctl disable nginx >/dev/null 2>&1 || true
 export DEBIAN_FRONTEND=noninteractive
+mkdir -p /root/xui_backups
+BACKUP_TS="$(date +%F-%H-%M-%S)"
+OLD_CADDY_BACKUP=""
+[ -f /etc/x-ui/x-ui.db ] && cp /etc/x-ui/x-ui.db "/root/xui_backups/x-ui.db.backup-${BACKUP_TS}" || true
+if [ -f /etc/caddy/Caddyfile ]; then
+    OLD_CADDY_BACKUP="/root/xui_backups/Caddyfile.backup-${BACKUP_TS}"
+    cp /etc/caddy/Caddyfile "$OLD_CADDY_BACKUP"
+fi
 if [ "$KEEP_XUI" -eq 0 ]; then
-    mkdir -p /root/xui_backups
-    [ -f /etc/x-ui/x-ui.db ] && cp /etc/x-ui/x-ui.db "/root/xui_backups/x-ui.db.backup-$(date +%F-%H-%M)" || true
     rm -rf /etc/x-ui /usr/local/x-ui /usr/bin/x-ui /etc/systemd/system/x-ui.service
 fi
 if [ "$KEEP_CADDY" -eq 0 ]; then
@@ -116,7 +135,7 @@ if [ "$KEEP_XUI" -eq 1 ]; then
     IS_UPDATE=1
     if [ ! -f /etc/systemd/system/x-ui.service ]; then
         echo -e "${YELLOW}Юнит x-ui.service отсутствует — переустановка (БД сохранена).${NC}"
-        wget -qO /tmp/xui-install.sh https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh
+        wget -qO /tmp/xui-install.sh https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh || curl -fsSL -o /tmp/xui-install.sh https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh
         printf "1\nn\n4\ny\n" | bash /tmp/xui-install.sh
         rm -f /tmp/xui-install.sh
     fi
@@ -124,7 +143,7 @@ if [ "$KEEP_XUI" -eq 1 ]; then
 else
     PANEL_PASS=$(openssl rand -hex 8)
     echo -e "${YELLOW}Установка 3x-ui (чистая)...${NC}"
-    wget -qO /tmp/xui-install.sh https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh
+    wget -qO /tmp/xui-install.sh https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh || curl -fsSL -o /tmp/xui-install.sh https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh
     printf "1\nn\n4\ny\n" | bash /tmp/xui-install.sh
     rm -f /tmp/xui-install.sh
     systemctl start x-ui || true
@@ -378,15 +397,17 @@ if IS_UPDATE == 0:
         hy_id = c.lastrowid
     first_inb = vless_id if vless_id else hy_id
     for x in seed:
-        c.execute("INSERT INTO clients (email,sub_id,uuid,password,auth,flow,security,limit_ip,total_gb,expiry_time,enable,tg_id,comment,reset,group_name,created_at,updated_at) "
-                  "VALUES (?,?,?,?,?,'','auto',0,0,0,1,0,'',0,'',?,?)",
-                  (x["name"],x["sub"],x["uuid"],x["uuid"],x["uuid"],now,now))
-        cid = c.lastrowid
-        for iid in (vless_id, hy_id):
-            if iid is None: continue
-            c.execute("INSERT INTO client_inbounds (client_id,inbound_id,flow_override,created_at) VALUES (?,?,'',?)",
-                      (cid,iid,now))
-        if first_inb is not None:
+        if 'clients' in tables:
+            c.execute("INSERT INTO clients (email,sub_id,uuid,password,auth,flow,security,limit_ip,total_gb,expiry_time,enable,tg_id,comment,reset,group_name,created_at,updated_at) "
+                      "VALUES (?,?,?,?,?,'','auto',0,0,0,1,0,'',0,'',?,?)",
+                      (x["name"],x["sub"],x["uuid"],x["uuid"],x["uuid"],now,now))
+            cid = c.lastrowid
+            if 'client_inbounds' in tables:
+                for iid in (vless_id, hy_id):
+                    if iid is None: continue
+                    c.execute("INSERT INTO client_inbounds (client_id,inbound_id,flow_override,created_at) VALUES (?,?,'',?)",
+                              (cid,iid,now))
+        if first_inb is not None and 'client_traffics' in tables:
             c.execute("INSERT INTO client_traffics (inbound_id,enable,email,up,down,expiry_time,total,reset,last_online) "
                       "VALUES (?,1,?,0,0,0,0,0,0)", (first_inb,x["name"]))
 else:
@@ -514,9 +535,98 @@ else
     BIND_LINE=""
 fi
 
-CONF="/etc/caddy/Caddyfile"
+PRESERVED_EXTRA=""
+PRESERVED_UZD=""
+PRESERVED_MODE2=""
+EXTRA_HAS_ROOT_HANDLE="0"
+if [ "$KEEP_CADDY" -eq 1 ] && [ -n "$OLD_CADDY_BACKUP" ] && [ -f "$OLD_CADDY_BACKUP" ]; then
+    read -r PRESERVED_EXTRA_B64 PRESERVED_UZD_B64 PRESERVED_MODE2_B64 EXTRA_HAS_ROOT_HANDLE < <(python3 - "$OLD_CADDY_BACKUP" "$DOMAIN" "$ALL_DOMAINS" "$CADDY_LISTEN_PORT" "$USE_VLESS" <<'PYPRES'
+import base64, re, sys
 
-cat > "$CONF" <<EOF
+txt = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+main_domain = sys.argv[2]
+excluded_domains = set(sys.argv[3].split())
+target_port = sys.argv[4]
+use_vless = (sys.argv[5] == "1")
+
+def find_site_block(content, dom):
+    site_pat = re.compile(r"^[ \t]*https://" + re.escape(dom) + r"(?::\d+)?[ \t]*\{", re.MULTILINE)
+    m = site_pat.search(content)
+    if not m:
+        return None
+    b_start = m.start()
+    depth = 0
+    i = m.end() - 1
+    in_comment = False
+    while i < len(content):
+        ch = content[i]
+        if ch == "\n":
+            in_comment = False
+        elif not in_comment and ch == "#" and (i == 0 or content[i - 1] in " \t\n"):
+            in_comment = True
+        elif not in_comment:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return content[b_start:i + 1]
+        i += 1
+    return None
+
+def grab_exact_markers(src, start_m, end_m):
+    m = re.search(
+        rf"(^[ \t]*{re.escape(start_m)}[ \t]*$.*?^[ \t]*{re.escape(end_m)}[ \t]*$)",
+        src,
+        flags=re.S | re.M,
+    )
+    return m.group(1) if m else ""
+
+main_block = find_site_block(txt, main_domain) or ""
+searx = grab_exact_markers(main_block, "# SEARXNG START", "# SEARXNG END") if main_block else ""
+aichat = grab_exact_markers(main_block, "# AI-CHAT START", "# AI-CHAT END") if main_block else ""
+uzd = grab_exact_markers(main_block, "# >>> UZD-WEB-STATION START >>>", "# <<< UZD-WEB-STATION END <<<") if main_block else ""
+if uzd:
+    uzd = re.sub(r"\bmax_size\s+6MB\b", "max_size 25MB", uzd)
+
+has_root_handle = "1" if re.search(r"^[ \t]*handle[ \t]*\{", aichat, re.M) else "0"
+if uzd and has_root_handle == "1":
+    print("WARN: в старом Caddyfile найдены и UZD, и AI-CHAT в корне — оставляю UZD, AI-CHAT переведите на подпуть (aichat-deploy --reconfig).", file=sys.stderr)
+    aichat = ""
+    has_root_handle = "0"
+
+extras = "\n".join(x for x in (searx, aichat) if x)
+
+mode2_blocks = []
+for m in re.finditer(
+    r"(^[ \t]*# AI-CHAT START[ \t]+(\S+)[ \t]*$.*?^[ \t]*# AI-CHAT END[ \t]+\2[ \t]*$)",
+    txt,
+    flags=re.S | re.M,
+):
+    m_dom = m.group(2)
+    if m_dom not in excluded_domains:
+        blk = m.group(1)
+        if use_vless:
+            blk = re.sub(r"^(https://" + re.escape(m_dom) + r")(?::\d+)?(\s*\{)", rf"\1:{target_port}\2", blk, flags=re.M)
+            if not re.search(r"^\s*bind\s+127\.0\.0\.1\b", blk, re.M):
+                blk = re.sub(r"^(https://" + re.escape(m_dom) + r":\d+\s*\{\n)", r"\1    bind 127.0.0.1\n", blk, count=1, flags=re.M)
+        mode2_blocks.append(blk)
+mode2 = "\n\n".join(mode2_blocks)
+
+enc = lambda s: base64.b64encode(s.encode("utf-8")).decode("ascii") if s else "-"
+print(enc(extras), enc(uzd), enc(mode2), has_root_handle)
+PYPRES
+    )
+    [ "$PRESERVED_EXTRA_B64" != "-" ] && PRESERVED_EXTRA="$(printf '%s' "$PRESERVED_EXTRA_B64" | base64 -d)"
+    [ "$PRESERVED_UZD_B64" != "-" ] && PRESERVED_UZD="$(printf '%s' "$PRESERVED_UZD_B64" | base64 -d)"
+    [ "$PRESERVED_MODE2_B64" != "-" ] && PRESERVED_MODE2="$(printf '%s' "$PRESERVED_MODE2_B64" | base64 -d)"
+fi
+
+CONF="/etc/caddy/Caddyfile"
+TMP_CONF="$(mktemp)"
+trap 'rm -f "$TMP_CONF"' EXIT
+
+cat > "$TMP_CONF" <<EOF
 {
     auto_https off
     admin off
@@ -545,37 +655,46 @@ ${BIND_LINE}
 EOF
 
 if [ -n "$WEB_PATH" ] && [ "$WEB_PATH" != "/" ]; then
-cat >> "$CONF" <<EOF
+cat >> "$TMP_CONF" <<EOF
     handle ${WEB_PATH}* {
         reverse_proxy 127.0.0.1:${PANEL_PORT}
     }
 EOF
 fi
 if [ -n "$SUB_PATH" ] && [ "$SUB_PATH" != "/" ]; then
-cat >> "$CONF" <<EOF
+cat >> "$TMP_CONF" <<EOF
     handle ${SUB_PATH}* {
         reverse_proxy 127.0.0.1:${SUB_PORT}
     }
 EOF
 fi
 if [ -n "$SUB_JSON_PATH" ] && [ "$SUB_JSON_PATH" != "/" ]; then
-cat >> "$CONF" <<EOF
+cat >> "$TMP_CONF" <<EOF
     handle ${SUB_JSON_PATH}* {
         reverse_proxy 127.0.0.1:${SUB_PORT}
     }
 EOF
 fi
 
-cat >> "$CONF" <<EOF
+if [ -n "$PRESERVED_EXTRA" ]; then
+    printf '\n%s\n' "$PRESERVED_EXTRA" >> "$TMP_CONF"
+fi
+
+if [ -n "$PRESERVED_UZD" ]; then
+    printf '\n%s\n' "$PRESERVED_UZD" >> "$TMP_CONF"
+elif [ "$EXTRA_HAS_ROOT_HANDLE" != "1" ]; then
+cat >> "$TMP_CONF" <<EOF
     handle {
         root * /var/www/decoy
         file_server
     }
-}
 EOF
+fi
+
+echo "}" >> "$TMP_CONF"
 
 for s in $SUBDOMAINS; do
-cat >> "$CONF" <<EOF
+cat >> "$TMP_CONF" <<EOF
 
 # HTTPS: СУБДОМЕН ${s}.${DOMAIN} — ТОЛЬКО TLS 1.3
 https://${s}.${DOMAIN}:${CADDY_LISTEN_PORT} {
@@ -588,6 +707,10 @@ ${BIND_LINE}
 }
 EOF
 done
+
+if [ -n "$PRESERVED_MODE2" ]; then
+    printf '\n%s\n' "$PRESERVED_MODE2" >> "$TMP_CONF"
+fi
 
 # --- UFW Настройка ---
 if command -v ufw >/dev/null 2>&1; then
@@ -605,10 +728,18 @@ fi
 # 11. СТАРТ
 # ============================================================
 echo -e "${YELLOW}[6/6] Запуск сервисов...${NC}"
-if ! caddy validate --config "$CONF"; then
-    echo -e "${RED}ОШИБКА В CADDY КОНФИГЕ${NC}"; exit 1
+if ! caddy validate --config "$TMP_CONF" --adapter caddyfile; then
+    echo -e "${RED}ОШИБКА В CADDY КОНФИГЕ${NC}"
+    if [ -n "$OLD_CADDY_BACKUP" ] && [ -f "$OLD_CADDY_BACKUP" ]; then
+        cp "$OLD_CADDY_BACKUP" "$CONF"
+        echo -e "${YELLOW}Восстановлен старый Caddyfile из ${OLD_CADDY_BACKUP}.${NC}"
+    fi
+    exit 1
 fi
+cp "$TMP_CONF" "$CONF"
+chmod 644 "$CONF"
 systemctl enable caddy >/dev/null 2>&1 || true
+systemctl reset-failed x-ui caddy >/dev/null 2>&1 || true
 systemctl restart caddy
 if [ "$IS_UPDATE" -eq 0 ]; then
     x-ui setting -username "$PANEL_USER" -password "$PANEL_PASS" >/dev/null 2>&1 || true
@@ -616,10 +747,141 @@ fi
 systemctl restart x-ui
 sleep 3
 
-# Удобная команда `panel` для вывода полного адреса панели 3x-ui
+# Полная команда `panel` для сводки по всем сервисам, подпискам, УЗД, ИИ-чату и SearXNG
 cat > /usr/local/bin/panel <<'PANELCMD'
-#!/bin/sh
-sqlite3 /etc/x-ui/x-ui.db "SELECT 'https://' || (SELECT value FROM settings WHERE key='subDomain' LIMIT 1) || (SELECT value FROM settings WHERE key='webBasePath' LIMIT 1);"
+#!/usr/bin/env python3
+import json, os, re, shutil, sqlite3, subprocess
+
+DB = "/etc/x-ui/x-ui.db"
+CADDY = "/etc/caddy/Caddyfile"
+
+domain = web_path = sub_path = sub_json = ""
+vless_info = None
+has_hy = False
+clients = []
+
+if os.path.isfile(DB):
+    try:
+        conn = sqlite3.connect(DB)
+        s = dict(conn.execute("SELECT key, value FROM settings").fetchall())
+        domain = (s.get("subDomain") or "").strip()
+        web_path = (s.get("webBasePath") or "").strip()
+        sub_path = (s.get("subPath") or "").strip()
+        sub_json = (s.get("subJsonPath") or "").strip()
+
+        row = conn.execute(
+            "SELECT listen, port, stream_settings FROM inbounds WHERE protocol='vless' LIMIT 1"
+        ).fetchone()
+        if row:
+            ss = json.loads(row[2] or "{}")
+            xh = ss.get("xhttpSettings") or {}
+            vless_info = (
+                row[0] or "127.0.0.1",
+                row[1],
+                xh.get("path") or "/",
+                xh.get("mode") or "auto",
+                ss.get("security") or "none",
+            )
+        has_hy = bool(conn.execute("SELECT 1 FROM inbounds WHERE protocol='hysteria' LIMIT 1").fetchone())
+        try:
+            clients = conn.execute(
+                "SELECT email, sub_id FROM clients WHERE sub_id IS NOT NULL AND sub_id != ''"
+            ).fetchall()
+        except Exception:
+            pass
+        conn.close()
+    except Exception as e:
+        print(f"[!] Ошибка чтения {DB}: {e}")
+
+caddy_txt = ""
+if os.path.isfile(CADDY):
+    caddy_txt = open(CADDY, encoding="utf-8", errors="ignore").read()
+    if not domain:
+        m = re.search(r"^[ \t]*https://([a-zA-Z0-9.-]+)(?::\d+)?[ \t]*\{", caddy_txt, re.M)
+        if m:
+            domain = m.group(1)
+
+searx_tok = ""
+m_tok = re.search(r"X-Search-Token\s+(\S+)", caddy_txt)
+if m_tok:
+    searx_tok = m_tok.group(1)
+
+has_uzd = "UZD-WEB-STATION START" in caddy_txt
+has_searx = bool(re.search(r"^[ \t]*# SEARXNG START[ \t]*$", caddy_txt, re.M))
+
+chat_url = ""
+m_chat_blk = re.search(r"^[ \t]*# AI-CHAT START[ \t]*$(.*?)^[ \t]*# AI-CHAT END[ \t]*$", caddy_txt, re.S | re.M)
+if m_chat_blk and domain:
+    cb = m_chat_blk.group(1)
+    m_sub = re.search(r"handle_path\s+(/[^*\s]+)/\*", cb)
+    if m_sub:
+        chat_url = f"https://{domain}{m_sub.group(1)}/"
+    elif re.search(r"^[ \t]*handle[ \t]*\{", cb, re.M):
+        chat_url = f"https://{domain}/"
+else:
+    m_mode2 = re.search(r"^[ \t]*# AI-CHAT START[ \t]+(\S+)[ \t]*$", caddy_txt, re.M)
+    if m_mode2:
+        chat_url = f"https://{m_mode2.group(1)}/"
+
+searx_url = ""
+m_sx = re.search(r"^[ \t]*# SEARXNG START[ \t]*$(.*?)^[ \t]*# SEARXNG END[ \t]*$", caddy_txt, re.S | re.M)
+if m_sx:
+    sx_dom = domain
+    before_sx = caddy_txt[:m_sx.start()]
+    all_doms_before = re.findall(r"^[ \t]*https://([a-zA-Z0-9.-]+)(?::\d+)?[ \t]*\{", before_sx, re.M)
+    if all_doms_before:
+        sx_dom = all_doms_before[-1]
+    m_sp = re.search(r"handle_path\s+(/[^*\s]*searxng)\*", m_sx.group(1))
+    if m_sp and sx_dom:
+        searx_url = f"https://{sx_dom}{m_sp.group(1)}"
+
+def svc_state(name):
+    r = subprocess.run(["systemctl", "is-active", name], capture_output=True, text=True)
+    return (r.stdout or "").strip() or "inactive"
+
+def docker_state(container):
+    if not shutil.which("docker"):
+        return "no-docker"
+    r = subprocess.run(["docker", "inspect", "-f", "{{.State.Status}}", container], capture_output=True, text=True)
+    if r.returncode != 0:
+        return "missing"
+    return (r.stdout or "").strip() or "unknown"
+
+print(f"\033[1;32m=== СВОДКА СЕРВЕРА ({domain or 'unknown'}) ===\033[0m")
+svcs = [f"caddy={svc_state('caddy')}", f"x-ui={svc_state('x-ui')}"]
+if has_uzd:
+    svcs.append(f"uzd-web={svc_state('uzd-web')}")
+if has_searx:
+    svcs.append(f"searxng={docker_state('searxng')}")
+print("Сервисы:       " + " | ".join(svcs))
+if domain and web_path:
+    print(f"Панель 3x-ui:  https://{domain}{web_path}")
+if domain and sub_path:
+    print(f"Подписки:      https://{domain}{sub_path}")
+if domain and sub_json:
+    print(f"Подписки JSON: https://{domain}{sub_json}")
+if vless_info:
+    lst, prt, xp, xm, xsec = vless_info
+    print(f"VLESS XHTTP:   {lst}:{prt} | path: {xp} | mode: {xm} | security: {xsec} (внешний: 443 TLS 1.2/1.3)")
+if has_hy:
+    print("Hysteria2:     0.0.0.0:443/udp (TLS 1.3)")
+if domain and has_uzd:
+    print(f"УЗД-станция:   https://{domain}/")
+if chat_url:
+    print(f"ИИ-чат:        {chat_url}")
+if searx_tok:
+    print(f"SearXNG Token: {searx_tok}")
+if searx_url:
+    print(f"SearXNG URL:   {searx_url}")
+
+if clients and domain and sub_path:
+    print("\n\033[1;33mПодписки клиентов (обычные):\033[0m")
+    for em, sid in clients:
+        print(f"  {em:10s} https://{domain}{sub_path}{sid}")
+if clients and domain and sub_json:
+    print("\n\033[1;33mПодписки клиентов (JSON):\033[0m")
+    for em, sid in clients:
+        print(f"  {em:10s} https://{domain}{sub_json}{sid}")
 PANELCMD
 chmod +x /usr/local/bin/panel
 # Проверка подписки
