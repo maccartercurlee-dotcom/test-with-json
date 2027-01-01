@@ -1,5 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+ask() {
+    local _prompt="$1"
+    local _var="$2"
+    local _ans=""
+    if [ -t 0 ]; then
+        read -rp "$_prompt" _ans || true
+    elif [ -r /dev/tty ]; then
+        read -rp "$_prompt" _ans </dev/tty || true
+    fi
+    printf -v "$_var" '%s' "$_ans"
+}
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -48,10 +61,10 @@ PYEOF
 
 if [ -n "$DETECTED_DOMAIN" ]; then
     echo -e "Обнаружен основной домен из Caddy: ${CYAN}${DETECTED_DOMAIN}${NC}"
-    read -rp "Использовать домен [${DETECTED_DOMAIN}]: " RAW_DOMAIN
+    ask "Использовать домен [${DETECTED_DOMAIN}]: " RAW_DOMAIN
     DOMAIN="${RAW_DOMAIN:-$DETECTED_DOMAIN}"
 else
-    read -rp "Введите основной домен (например, example.com): " RAW_DOMAIN
+    ask "Введите основной домен (например, example.com): " RAW_DOMAIN
     DOMAIN="$RAW_DOMAIN"
 fi
 DOMAIN=$(echo "$DOMAIN" | tr -cd 'a-zA-Z0-9.-' | sed 's/^\.*//;s/\.*$//')
@@ -64,15 +77,21 @@ GITHUB_REPO="maccartercurlee-dotcom/test-with-json"
 ZIP_PATH="${1:-}"
 
 if [ -z "$ZIP_PATH" ]; then
-    echo -e "${YELLOW}Проверяю самую свежую версию станции на GitHub Releases...${NC}"
+    echo -e "${YELLOW}Проверяю самую свежую WEB-версию станции на GitHub Releases...${NC}"
     GH_INFO=$(python3 - "$GITHUB_REPO" <<'PYEOF' 2>/dev/null || true
-import json, sys, urllib.request
+import json, re, sys, urllib.request
 repo = sys.argv[1]
 headers = {"User-Agent": "uzd-installer", "Accept": "application/vnd.github+json"}
+EXCLUDE = ("desktop", "windows", "exe", "bat", "macos", "win32", "win64")
+def parse_ver(name):
+    m = re.search(r"v(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?", name.lower())
+    if not m:
+        return (0, 0, 0, 0)
+    return tuple(int(g) if g is not None else 0 for g in m.groups())
 candidates = []
 try:
-    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=30", headers=headers)
-    with urllib.request.urlopen(req, timeout=8) as r:
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=50", headers=headers)
+    with urllib.request.urlopen(req, timeout=10) as r:
         releases = json.loads(r.read().decode("utf-8"))
     for rel in releases:
         if rel.get("draft"):
@@ -80,47 +99,93 @@ try:
         for a in rel.get("assets", []):
             name = a.get("name", "")
             low = name.lower()
-            if low.endswith(".zip") and "uzd" in low:
-                ts = a.get("updated_at") or a.get("created_at") or rel.get("published_at") or ""
-                candidates.append((ts, name, a.get("browser_download_url", "")))
+            if not (low.endswith(".zip") and "uzd" in low):
+                continue
+            if any(bad in low for bad in EXCLUDE):
+                continue
+            is_web = 1 if ("web" in low or "vps" in low) else 0
+            ver = parse_ver(name)
+            ts = a.get("updated_at") or a.get("created_at") or rel.get("published_at") or ""
+            size = int(a.get("size") or 0)
+            candidates.append((is_web, ver, ts, name, size, a.get("browser_download_url", "")))
     if candidates:
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        _, name, url = candidates[0]
-        print(f"{name}|{url}")
+        candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        _, _, _, name, size, url = candidates[0]
+        print(f"{name}|{size}|{url}")
 except Exception:
     pass
 PYEOF
 )
     if [ -n "$GH_INFO" ]; then
-        GH_NAME="${GH_INFO%%|*}"
-        GH_URL="${GH_INFO#*|}"
+        IFS='|' read -r GH_NAME GH_SIZE GH_URL <<< "$GH_INFO"
         TARGET_ZIP="/opt/${GH_NAME}"
-        if [ -f "$TARGET_ZIP" ]; then
-            echo -e "${GREEN}  -> Самая свежая версия уже скачана: ${CYAN}${TARGET_ZIP}${NC}"
+        LOCAL_SIZE=0
+        [ -f "$TARGET_ZIP" ] && LOCAL_SIZE="$(stat -c '%s' "$TARGET_ZIP" 2>/dev/null || echo 0)"
+        if [ -f "$TARGET_ZIP" ] && { [ "${GH_SIZE:-0}" -eq 0 ] || [ "$LOCAL_SIZE" = "$GH_SIZE" ]; }; then
+            echo -e "${GREEN}  -> Самая свежая WEB-версия уже скачана: ${CYAN}${TARGET_ZIP}${NC}"
             ZIP_PATH="$TARGET_ZIP"
         else
-            echo -e "${YELLOW}  -> Найдена новая версия на GitHub: ${CYAN}${GH_NAME}${NC}"
+            echo -e "${YELLOW}  -> Найдена новая WEB-версия на GitHub: ${CYAN}${GH_NAME}${NC}"
             mkdir -p /opt
-            if curl -fSL -o "$TARGET_ZIP" "$GH_URL"; then
+            TMP_DL="${TARGET_ZIP}.tmp.$$"
+            if curl -fsSL --retry 2 --connect-timeout 15 -o "$TMP_DL" "$GH_URL" && [ -s "$TMP_DL" ]; then
+                mv -f "$TMP_DL" "$TARGET_ZIP"
                 ZIP_PATH="$TARGET_ZIP"
                 echo -e "${GREEN}  -> Скачано: ${ZIP_PATH}${NC}"
+            else
+                rm -f "$TMP_DL"
+                echo -e "${YELLOW}  -> Не удалось скачать с GitHub — ищу локальный архив...${NC}"
             fi
         fi
     fi
 fi
 
 if [ -z "$ZIP_PATH" ]; then
-    AUTO_ZIP=$(find /opt /root "$(pwd)" -maxdepth 2 -type f \( -iname "*UZD*Clinic*.zip" -o -iname "*uzd_clinic*.zip" \) -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)
+    AUTO_ZIP=$(python3 - "$(pwd)" <<'PYEOF' 2>/dev/null || true
+import os, re, sys
+EXCLUDE = ("desktop", "windows", "exe", "bat", "macos", "win32", "win64")
+def parse_ver(name):
+    m = re.search(r"v(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?", name.lower())
+    return tuple(int(g) if g is not None else 0 for g in m.groups()) if m else (0, 0, 0, 0)
+roots = ["/opt", "/root", sys.argv[1]]
+best = None
+for root in roots:
+    if not os.path.isdir(root):
+        continue
+    base_depth = os.path.realpath(root).rstrip("/").count("/")
+    for cur, dirs, files in os.walk(root):
+        if os.path.realpath(cur).rstrip("/").count("/") - base_depth >= 2:
+            dirs[:] = []
+            continue
+        for f in files:
+            low = f.lower()
+            if not (low.endswith(".zip") and "uzd" in low):
+                continue
+            if any(bad in low for bad in EXCLUDE):
+                continue
+            full = os.path.join(cur, f)
+            try:
+                mt = os.path.getmtime(full)
+            except OSError:
+                continue
+            is_web = 1 if ("web" in low or "vps" in low) else 0
+            key = (is_web, parse_ver(f), mt)
+            if best is None or key > best[0]:
+                best = (key, full)
+if best:
+    print(best[1])
+PYEOF
+)
     if [ -n "$AUTO_ZIP" ] && [ -f "$AUTO_ZIP" ]; then
         echo -e "Найден локальный архив станции: ${CYAN}${AUTO_ZIP}${NC}"
-        read -rp "Путь к ZIP-архиву [${AUTO_ZIP}]: " USER_ZIP
+        ask "Путь к ZIP-архиву [${AUTO_ZIP}]: " USER_ZIP
         ZIP_PATH="${USER_ZIP:-$AUTO_ZIP}"
     elif [ -f "${APP_DIR}/server.py" ]; then
         echo -e "${YELLOW}ZIP-архив не найден, но станция уже установлена в ${APP_DIR}.${NC}"
-        read -rp "Введите путь к новому ZIP (или Enter — просто перепривязать Caddy к ${APP_DIR}): " USER_ZIP
+        ask "Введите путь к новому ZIP (или Enter — просто перепривязать Caddy к ${APP_DIR}): " USER_ZIP
         ZIP_PATH="${USER_ZIP:-}"
     else
-        read -rp "Укажите полный путь к ZIP-архиву вручную: " USER_ZIP
+        ask "Укажите полный путь к ZIP-архиву вручную: " USER_ZIP
         ZIP_PATH="$USER_ZIP"
     fi
 fi
@@ -292,7 +357,7 @@ Disallow: /
 
     handle {{
         request_body {{
-            max_size 6MB
+            max_size 25MB
         }}
         reverse_proxy 127.0.0.1:{port} {{
             flush_interval -1
@@ -478,8 +543,9 @@ echo "  • VLESS XHTTP Reality + Hysteria2 (порт 443 TCP/UDP)"
 echo "  • Панель 3x-ui, ссылки подписок (обычные и JSON) и все субдомены"
 echo "  • SSL-сертификат Let's Encrypt и автопродление"
 echo ""
-echo -e "${YELLOW}Как обновлять станцию в будущем (1 команда):${NC}"
-echo "  sudo bash /opt/uzd_web/update_vps.sh /opt/имя_нового_архива.zip /opt/uzd_web"
+echo -e "${YELLOW}Как обновлять станцию в будущем (1 команда прямо с GitHub):${NC}"
+echo "  curl -fsSL https://raw.githubusercontent.com/maccartercurlee-dotcom/test-with-json/main/caddywork.sh | sudo bash"
+echo "  (или локально: sudo bash /opt/uzd_web/update_vps.sh /opt/имя_нового_архива.zip /opt/uzd_web)"
 echo ""
 echo -e "${YELLOW}Важно:${NC} если позже снова прогоните VPN-скрипт (он перезаписывает Caddyfile),"
 echo "просто запустите этот скрипт ещё раз (можно даже без ZIP) — он за 3 секунды вернёт станцию на домен."
